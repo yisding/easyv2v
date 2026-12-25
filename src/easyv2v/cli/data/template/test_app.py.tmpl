@@ -1,0 +1,32 @@
+"""Rehearsals of PROJECT_NAME: the real app and engine, a scripted voice, a virtual clock. No key, no network."""
+
+from __future__ import annotations
+
+from easyv2v import Answer
+from easyv2v.testing import Call, ScriptedBrain, on_caller, rehearse
+
+from app import app
+
+
+def test_a_caller_books_a_slot() -> None:
+    with rehearse(app) as call:
+        call.run_until_quiet()
+        call.caller_says("My name is Dana Reyes, born on 4th of May 1988")
+        call.run_until_quiet()
+        assert call.session.view.stage == "schedule"
+        call.caller_says("Please book me on Thursday")
+        call.run_until(lambda call: call.voice_said("Shall I book"))
+        call.caller_says("Yes please")
+        call.run_until_quiet()
+        assert call.tool("book_slot").ran == 1
+        assert call.session.view.stage == "wrap_up"
+
+
+def test_nothing_is_booked_before_the_caller_is_verified() -> None:
+    eager = ScriptedBrain(Call("book_slot", day="thursday", time="9:30"), Answer("That is not possible yet."))
+    # obedience=0.0: the voice ignores every instruction, and the tool is denied all the same
+    with rehearse(app, agent=eager, script=[on_caller("book").hands_off()], obedience=0.0) as call:
+        call.caller_says("Just book me on Thursday")
+        call.run_until_quiet()
+        assert call.tool("book_slot").denied
+        assert call.tool("book_slot").ran == 0

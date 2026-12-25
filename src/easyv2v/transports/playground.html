@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>easyv2v playground</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --ink: #1c2024; --soft: #60646c; --line: #d9d9e0; --paper: #fcfcfd; --go: #12715b; --stop: #b42318; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #edeef0; --soft: #b0b4ba; --line: #43484e; --paper: #111113; --go: #1f8a70; --stop: #d1453b; } }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--paper); color: var(--ink);
+         font: 16px/1.5 system-ui, sans-serif; }
+  main { width: min(22rem, 90vw); display: grid; gap: 1.25rem; }
+  h1 { font-size: 1.25rem; margin: 0; }
+  p { margin: 0; color: var(--soft); min-height: 3em; }
+  label { display: flex; gap: .5rem; align-items: center; }
+  button { font: inherit; min-height: 2.75rem; border: 1px solid var(--line); border-radius: .5rem; background: none; color: inherit; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+  #call { background: var(--go); border-color: var(--go); color: #fff; font-weight: 600; }
+  #call.live { background: var(--stop); border-color: var(--stop); }
+  .meters { display: grid; grid-template-columns: auto 1fr; gap: .35rem .75rem; align-items: center; color: var(--soft); font-size: .875rem; }
+  meter { width: 100%; }
+  .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: .5rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>easyv2v playground</h1>
+  <p id="status" role="status">Press Start and allow the microphone.</p>
+  <label><input type="checkbox" id="headphones"> I am wearing headphones</label>
+  <button id="call">Start</button>
+  <button id="interrupt" disabled>Interrupt the voice (Esc)</button>
+  <div class="meters">
+    <span>You</span><meter id="mic" max="0.4"></meter>
+    <span>Voice</span><meter id="voice" max="0.4"></meter>
+  </div>
+  <div class="keys" id="keys" aria-label="Phone keys"></div>
+</main>
+
+<script id="worklets" type="text/plain">
+// Microphone: averages down (or repeats up) to the wire's rate and sends 20 ms frames of 16-bit samples.
+registerProcessor("capture", class extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const rate = options.processorOptions.rate;
+    this.ratio = sampleRate / rate;
+    this.frame = new Int16Array(rate / 50);
+    this.count = 0; this.sum = 0; this.filled = 0;
+  }
+  process([[input]]) {
+    if (!input) return true;
+    for (const sample of input) {
+      let rest = 1;
+      while (rest > 1e-9) {
+        const take = Math.min(rest, this.ratio - this.filled);
+        this.sum += sample * take; this.filled += take; rest -= take;
+        if (this.filled < this.ratio - 1e-9) continue;
+        this.frame[this.count++] = Math.max(-1, Math.min(1, this.sum / this.ratio)) * 32767;
+        this.sum = 0; this.filled = 0;
+        if (this.count === this.frame.length) { this.port.postMessage(this.frame.slice()); this.count = 0; }
+      }
+    }
+    return true;
+  }
+});
+
+// Speaker: plays the frames of one epoch, and says what was heard: every 100 ms, at each mark, and after a clear.
+registerProcessor("playback", class extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.epoch = 0; this.latency = 0; this.blocks = 0;
+    this.quiet = 0;                                 // samples of silence since the last audio
+    this.restart();
+    this.port.onmessage = ({data}) => this[data.type](data);
+  }
+  restart() { this.queue = []; this.offset = 0; this.marks = []; this.taken = 0; this.shown = 0; this.said = 0; }
+  delay({samples}) { this.latency = samples; }
+  audio({epoch, pcm}) { if (epoch === this.epoch) this.queue.push(new Int16Array(pcm)); }
+  mark(mark) { if (mark.epoch === this.epoch) this.marks.push(mark); }
+  clear({epoch}) {                                  // what the device has taken will still be heard
+    this.port.postMessage({type: "cleared", samples: this.taken, epoch: this.epoch});
+    this.restart();
+    this.epoch = epoch;
+  }
+  process(inputs, [[output]]) {
+    let filled = 0;
+    while (filled < output.length && this.queue.length) {
+      const frame = this.queue[0], count = Math.min(output.length - filled, frame.length - this.offset);
+      for (let i = 0; i < count; i++) output[filled + i] = frame[this.offset + i] / 32768;
+      filled += count; this.offset += count;
+      if (this.offset === frame.length) { this.queue.shift(); this.offset = 0; }
+    }
+    this.taken += filled;
+    this.quiet = filled ? output.length - filled : this.quiet + output.length;
+    this.shown = Math.max(this.shown, this.taken - Math.max(0, this.latency - this.quiet));
+    while (this.marks.length && this.marks[0].samples <= this.shown)
+      this.port.postMessage({type: "mark", name: this.marks.shift().name});
+    this.blocks += output.length;
+    if (this.blocks >= sampleRate / 10) {
+      this.blocks = 0;
+      if (this.shown > this.said) this.port.postMessage({type: "played", samples: this.shown, epoch: this.epoch});
+      this.said = this.shown;
+    }
+    return true;
+  }
+});
+</script>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const worklets = URL.createObjectURL(new Blob([$("worklets").textContent], {type: "text/javascript"}));
+let call = null;                                    // {socket, microphone, contexts, speaker} while one is on
+
+const say = text => { $("status").textContent = text; };
+const send = message => { if (call?.socket?.readyState === WebSocket.OPEN) call.socket.send(message); };
+const press = name => send(JSON.stringify({type: "key", name}));
+const level = pcm => Math.sqrt(pcm.reduce((sum, value) => sum + value * value, 0) / (pcm.length || 1)) / 32768;
+
+async function start() {
+  if (!navigator.mediaDevices) return say("The browser gives the microphone only to pages on localhost or https.");
+  const mine = call = {contexts: []};
+  $("call").textContent = "Hang up"; $("call").classList.add("live"); $("headphones").disabled = true;
+  say("Waiting for the microphone...");
+  try {
+    const headphones = $("headphones").checked;
+    mine.microphone = await navigator.mediaDevices.getUserMedia(
+      {audio: {echoCancellation: !headphones, noiseSuppression: true, autoGainControl: true, channelCount: 1}});
+    if (call !== mine) return release(mine);
+    const cancels = mine.microphone.getAudioTracks()[0].getSettings().echoCancellation;
+    connect(mine, headphones ? "headset" : cancels === false ? "open" : "aec");
+  } catch (problem) {
+    if (call === mine) stop(`No microphone: ${problem.message}`);
+  }
+}
+
+function connect(mine, echo) {
+  say("Connecting...");
+  const address = new URL("ws" + location.search, location.href);         // keeps ?token=
+  address.protocol = address.protocol.replace("http", "ws");
+  const socket = mine.socket = new WebSocket(address);
+  let format = null, opened = false, steps = Promise.resolve();
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => { opened = true; socket.send(JSON.stringify({type: "config", echo})); };
+  socket.onclose = ({reason}) => {
+    if (call === mine) stop(opened ? `The call has ended${reason ? ": " + reason : ""}.`
+                                   : "Could not connect: the token is wrong, all lines are busy, or the server is down.");
+  };
+  const handle = async message => {
+    if (call !== mine) return;
+    if (typeof message !== "string") {
+      const pcm = message.slice(4);
+      $("voice").value = level(new Int16Array(pcm));
+      mine.speaker.postMessage({type: "audio", epoch: new DataView(message).getUint32(0, true), pcm}, [pcm]);
+      return;
+    }
+    const order = JSON.parse(message);
+    if (order.type === "format") { format = order; await openSpeaker(mine, order.output.rate); }
+    else if (order.type === "ready") {
+      await openMicrophone(mine, format.input.rate);
+      $("interrupt").disabled = false;
+      say(echo === "open" ? "Connected. The voice cannot hear you while it speaks." : "Connected. Say something.");
+    }
+    else if (order.type === "clear" || order.type === "mark") mine.speaker.postMessage(order);
+  };
+  socket.onmessage = ({data}) => {                  // strictly in order, although opening the speaker takes a while
+    steps = steps.then(() => handle(data)).catch(problem => { if (call === mine) stop(`Stopped: ${problem.message}`); });
+  };
+}
+
+async function openSpeaker(mine, rate) {
+  const context = new AudioContext({sampleRate: rate, latencyHint: "interactive"});
+  mine.contexts.push(context);
+  await context.audioWorklet.addModule(worklets);
+  await context.resume();
+  const node = new AudioWorkletNode(context, "playback", {numberOfInputs: 0, outputChannelCount: [1]});
+  node.connect(context.destination);
+  mine.speaker = node.port;
+  node.port.onmessage = ({data}) => send(JSON.stringify(data));
+  const delay = () => node.port.postMessage(
+    {type: "delay", samples: Math.round(((context.outputLatency || 0) + (context.baseLatency || 0)) * rate)});
+  delay();
+  mine.timer = setInterval(() => { delay(); $("voice").value *= 0.6; }, 200);
+}
+
+async function openMicrophone(mine, rate) {
+  let context, source;
+  try {
+    context = new AudioContext({sampleRate: rate, latencyHint: "interactive"});
+    source = context.createMediaStreamSource(mine.microphone);
+  } catch {                                         // Firefox takes a microphone only at its own rate
+    context?.close();
+    context = new AudioContext({latencyHint: "interactive"});
+    source = context.createMediaStreamSource(mine.microphone);
+  }
+  mine.contexts.push(context);
+  await context.audioWorklet.addModule(worklets);
+  const node = new AudioWorkletNode(context, "capture",
+    {numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit", processorOptions: {rate}});
+  node.port.onmessage = ({data}) => { $("mic").value = level(data); send(data.buffer); };
+  source.connect(node);
+}
+
+function release(mine) {
+  clearInterval(mine.timer);
+  mine.socket?.close();
+  mine.microphone?.getTracks().forEach(track => track.stop());
+  mine.contexts.forEach(context => context.close());
+}
+
+function stop(text) {
+  const mine = call;
+  call = null;
+  release(mine);
+  $("call").textContent = "Start"; $("call").classList.remove("live");
+  $("headphones").disabled = false; $("interrupt").disabled = true;
+  $("mic").value = $("voice").value = 0;
+  say(text);
+}
+
+$("call").onclick = () => call ? stop("You hung up.") : start();
+$("interrupt").onclick = () => press("interrupt");
+addEventListener("keydown", event => { if (event.key === "Escape") press("interrupt"); });
+for (const key of "123456789*0#") {
+  const button = document.createElement("button");
+  button.textContent = key;
+  button.onclick = () => press(key);
+  $("keys").append(button);
+}
+</script>
+</body>
+</html>

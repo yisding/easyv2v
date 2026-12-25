@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import inspect
 import sys
 import types
 from typing import Any
@@ -50,11 +50,10 @@ def test_rule_is_plain_data_on_the_skeleton() -> None:
     assert Rule(Trigger("start"), repeat=True).reactions == ()
 
 
-async def test_cross_package_entry_points_exist_and_name_their_owner() -> None:
-    with pytest.raises(NotImplementedError, match="WP0b"):
-        await open_websocket("wss://example.invalid", {})
-    with pytest.raises(NotImplementedError, match="WP1"):
-        await serve("browser", lambda transport: asyncio.sleep(0))
+def test_cross_package_entry_points_exist() -> None:
+    assert inspect.iscoroutinefunction(open_websocket) and inspect.iscoroutinefunction(serve)
+    assert list(inspect.signature(open_websocket).parameters) == ["url", "headers"]
+    assert list(inspect.signature(serve).parameters)[:2] == ["mode", "on_call"]
 
 
 def test_fill_replaces_only_stubs(monkeypatch: pytest.MonkeyPatch) -> None:

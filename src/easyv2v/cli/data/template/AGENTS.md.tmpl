@@ -1,0 +1,14 @@
+# PROJECT_NAME: notes for contributors and coding assistants
+
+`app.py` holds the agent, its tools and the stages. `test_app.py` rehearses them without a key. Run `python -m pytest` after
+every change, and `easyv2v doctor app:app` before the first real call.
+
+1. `acked` and `delivered` are not success. `receipt.proven` is the only success-shaped property.
+2. `done` is not `told`: a task can finish without the caller having heard its answer.
+3. What must happen belongs in a stage, a gate or a clip, never in a prompt.
+4. Declare the `effect` of every tool. An undeclared tool counts as a write.
+5. Say who approves: the caller (`confirm=`) or your code (`gate=`). Money is never approved by the caller's own yes.
+6. Await receipts outside audio handlers.
+7. Test each steering rule once at `obedience=0.0`: it shows what is enforced, and not only asked for.
+
+`easyv2v explain steering` lists the verbs, `easyv2v explain E404` an error code, `easyv2v docs` the guides.

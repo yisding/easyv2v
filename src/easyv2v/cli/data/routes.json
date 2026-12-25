@@ -1,0 +1,16 @@
+[
+  {"path": "README.md", "question": "What is easyv2v, and how do I hear it work?"},
+  {"path": "docs/steering.md", "question": "How do I steer a voice while it talks, and how do I know that it worked?"},
+  {"path": "docs/latency.md", "question": "What does each kind of steering cost, and what do the profiles change?"},
+  {"path": "docs/agents.md", "question": "How do I connect the agent I already have?"},
+  {"path": "docs/tasks.md", "question": "What happens between a hand-off and the moment the caller has heard the answer?"},
+  {"path": "docs/stages.md", "question": "How do I limit what the agent may do at each step of the call?"},
+  {"path": "docs/oversight.md", "question": "How can my code watch a call and step in?"},
+  {"path": "docs/models.md", "question": "What can each voice model do, and how sure are we?"},
+  {"path": "docs/testing.md", "question": "How do I test steering with no key and no microphone?"},
+  {"path": "docs/telephony.md", "question": "How do I answer phone calls through Twilio?"},
+  {"path": "docs/when-not.md", "question": "When should I not use this?"},
+  {"path": "docs/architecture.md", "question": "How is it built, and what always holds?"},
+  {"path": "docs/reference/errors.md", "question": "What does this error code mean, and what do I change?"},
+  {"path": "docs/reference/events.md", "question": "Which events can I subscribe to?"}
+]

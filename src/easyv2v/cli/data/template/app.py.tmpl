@@ -1,0 +1,67 @@
+"""PROJECT_NAME: a receptionist that verifies the caller, books a slot and says goodbye.
+
+Hear it with a key:  export OPENAI_API_KEY=... && python app.py
+Test it without one: python -m pytest"""
+
+from __future__ import annotations
+
+import re
+import sys
+
+from easyv2v import Answer, BrainContext, BrainTask, Stage, ToolRule, VoiceApp, current_call
+
+SLOTS = {"thursday": ["9:30", "11:00"], "friday": ["14:00"]}            # your calendar goes here
+
+
+async def check_identity(name: str, birth_date: str) -> str:
+    """Verify the caller."""
+    current_call().facts["verified"] = True                              # this fact opens the next stage
+    return f"{name} is verified."
+
+
+async def find_slots(day: str) -> str:
+    """Find the free slots of a day."""
+    return ", ".join(SLOTS.get(day.lower(), [])) or "nothing"
+
+
+async def book_slot(day: str, time: str) -> str:
+    """Book a slot."""
+    SLOTS[day.lower()].remove(time)
+    return f"{day} at {time} is booked."
+
+
+async def desk(task: BrainTask, ctx: BrainContext) -> Answer:
+    """The agent. These rules keep the template free of keys; put your own agent here, from any framework."""
+    said = task.request.lower()
+    if birth := re.search(r"(\d{1,2}(?:st|nd|rd|th)? of \w+ \d{4})", said):
+        who = said[:birth.start()].replace("my name is", "").replace("born on", "").strip(" ,.").title()
+        return Answer(await ctx.tools.call(check_identity, name=who, birth_date=birth[1]), next="Ask which day suits.")
+    day = next((day for day in SLOTS if day in said), None)
+    if day is None:
+        return Answer("The desk needs a day.", next="Ask which day suits.", status="needs_input")
+    free = await ctx.tools.call(find_slots, day=day)
+    if "book" not in said or free == "nothing":
+        return Answer(f"Free on {day}: {free}.", next="Ask which one to book.")
+    return Answer(await ctx.tools.call(book_slot, day=day, time=free.split(", ")[0]))
+
+
+app = VoiceApp(
+    "You are the receptionist of Bright Dental. Be brief and friendly. Never give medical advice.",
+    agent=desk,
+    briefing="Open 9 to 5 on weekdays. 12 High Street.",
+    greeting="Hello, this is Bright Dental. How can I help?",
+    agent_can=["verify the caller", "look up free slots and book them"],
+    delegate_when=["the caller gives their name and date of birth", "the caller asks for an appointment"],
+    read_only=["check_identity", "find_slots"],
+    tool_rules={"book_slot": ToolRule(confirm="Shall I book {day} at {time}?", status_label="booking the slot")},
+    stages=[
+        Stage("verify", "Ask for the caller's name and date of birth. Do not discuss appointments yet.",
+              tools=[check_identity], exits={"schedule": lambda view: bool(view.facts.get("verified"))}),
+        Stage("schedule", "Offer the earliest slot first.", tools=[find_slots, book_slot],
+              exits={"wrap_up": lambda view: view.did("book_slot")}),
+        Stage("wrap_up", "Confirm the outcome, then say goodbye."),
+    ],
+)
+
+if __name__ == "__main__":
+    app.run("browser" if "browser" in sys.argv else "local")
