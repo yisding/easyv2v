@@ -67,6 +67,7 @@ class _Segment:
     gap: bool = False                                      # its transcript may belong elsewhere: the anchor jumped
     caller_spoke: bool = False
     ended: bool = False
+    broken: bool = False                                   # its connection was lost in mid-sentence
     turn: Turn | None = None                               # kept once nothing about it can change
     ends: list[int] | None = None                          # what _ends() found, until a piece, a sound or its end comes
 
@@ -304,6 +305,11 @@ class PlaybackLedger:
         if segment in self._segments:
             self._segments[segment].ended, self._segments[segment].ends = True, None
 
+    def _break(self, segment: int) -> None:
+        """The rest of this sentence was never sent."""
+        if segment in self._segments:
+            self._segments[segment].broken, self._segments[segment].turn = True, None
+
     def _begin_clip(self, clip_id: str, text: str, total: int) -> None:
         """From now on `clip_id` means this playing of it: an earlier one proves nothing about it."""
         self._clips.append((clip_id, _Clip(self._epoch, self._written, total, text=text, seen_at=self._now)))
@@ -444,7 +450,7 @@ class PlaybackLedger:
     def _pieces_heard(self, seg: _Segment, reached: int) -> int:
         if not seg.pieces:
             return 0
-        if seg.ended and reached >= seg.extent:            # heard to its end: allow for inexact times
+        if seg.ended and not seg.broken and reached >= seg.extent:         # heard to its end: allow for inexact times
             if seg.base_ms is None and not seg.gap:
                 return len(seg.pieces)
             if seg.base_ms is None:                        # some of the text may be another's: no more than its voice holds
@@ -541,7 +547,7 @@ class PlaybackLedger:
         ended_at = self._time_of(seg, min(reached, seg.extent)) if over else None
         settled = ended_at is not None and self._now >= ended_at + self._tail_s
         turn = Turn("assistant", heard.text, started_at, ended_at, heard.unheard,
-                    cut and reached < seg.extent, settled, heard.confidence)
+                    seg.broken or cut and reached < seg.extent, settled, heard.confidence)
         if settled and seg.ended:
             seg.turn = turn
         return turn

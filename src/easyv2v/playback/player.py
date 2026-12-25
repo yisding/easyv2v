@@ -402,6 +402,11 @@ class Player:
         if speech := self._speeches.get(number):
             speech.ended = True
 
+    def _break_off(self) -> None:
+        """The connection was lost in the middle of a sentence. What comes next is another one."""
+        self.ledger._break(self._current)
+        self._quiet_ms = max(self._quiet_ms, self._gap_ms)
+
     def _start_segment(self, generation: str | None = None) -> _Speech:
         self._end(self._segment)
         self._segment += 1

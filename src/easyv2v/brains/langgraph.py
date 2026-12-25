@@ -6,6 +6,8 @@ import asyncio
 import concurrent.futures
 import functools
 import inspect
+import json
+import secrets
 import threading
 import types
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -41,8 +43,10 @@ if TYPE_CHECKING:
     )
 
 _GATE_KEY = "easyv2v_gate"                                 # the state key by which a compiled graph shows its EasyV2VGate
+_RUN_KEY = "easyv2v_run"                                   # in the metadata of every checkpoint: the run that wrote it
 _THREAD_WAIT_S = 5.0                                       # how long a tool in a worker thread waits for the event loop
 _gateway: ContextVar[ToolGateway | None] = ContextVar("easyv2v_langgraph_gateway", default=None)
+_handoffs: ContextVar[set[str] | None] = ContextVar("easyv2v_langgraph_handoffs", default=None)
 _in_gate: ContextVar[bool] = ContextVar("easyv2v_langgraph_in_gate", default=False)
 
 
@@ -61,6 +65,9 @@ def LangGraph(graph: Any, *, input: Callable[[str], Any] | None = None, config: 
         raise error("E101", message="question= and resume= belong together: one reads your interrupt payload, the other "
                                     "builds the value the graph continues with", fix="pass both, or neither")
     _check_memory(memory, window)
+    if (saver := _checkpointer(graph)) is not None and _sync_only(saver):
+        raise error("E104", message=f"{type(saver).__name__} has no async methods, and easyv2v runs a graph with ainvoke()",
+                    fix="compile the graph with the async saver of the same package, for example AsyncSqliteSaver or AsyncPostgresSaver")
     channels = _of_graph(graph, "channels")
     if input is None and channels is not None and "messages" not in channels:
         raise error("E104", message="this graph has no `messages` in its state, so it cannot be told the request as it is",
@@ -71,6 +78,12 @@ def LangGraph(graph: Any, *, input: Callable[[str], Any] | None = None, config: 
 def _checkpointer(graph: Any) -> Any:
     saver = _of_graph(graph, "checkpointer")
     return None if isinstance(saver, bool) else saver
+
+
+def _sync_only(saver: Any) -> bool:
+    """Is aget_tuple() nothing but a NotImplementedError? It is inherited (PostgresSaver) or says so itself (SqliteSaver)."""
+    code = getattr(getattr(type(saver), "aget_tuple", None), "__code__", None)
+    return code is not None and code.co_names[:1] == ("NotImplementedError",)
 
 
 class _LangGraphBrain:
@@ -107,6 +120,7 @@ class _LangGraphThread:
         self._brain = brain
         self._id = conversation_id
         self._runs = 0
+        self._handoffs: set[str] = set()                   # the calls that sent the graph to another node
         self._spoilt = 0                                   # threads that a saver could not forget after a failed first run
 
     async def run(self, task: BrainTask, ctx: BrainContext) -> AsyncIterator[BrainEvent]:
@@ -116,7 +130,8 @@ class _LangGraphThread:
         # A window is resent with every task. A graph with a checkpointer can then still pause, on a thread for this run only
         thread_id = f"{self._id}:{task.id}.{task.revision}.{self._runs}" if brain.window is not None else (
             f"{self._id}:{self._spoilt}" if self._spoilt else self._id)
-        config = await self._config(ctx, thread_id, tripwire)
+        run_id = f"{task.id}.{task.revision}.{secrets.token_hex(8)}"
+        config = await self._config(ctx, thread_id, run_id, tripwire)
         before = (await brain.graph.aget_state(config)).config if brain.window is None else None
         keep = False
         try:
@@ -124,7 +139,7 @@ class _LangGraphThread:
             keep = brain.window is None and ctx.current and tripwire.ended is None
         finally:
             if not keep and brain.saver is not None:
-                await _settled(self._roll_back(config, thread_id, before))
+                await _settled(self._roll_back(run_id, thread_id, before))
 
     async def steer(self, task: BrainTask) -> bool:
         return False
@@ -132,17 +147,18 @@ class _LangGraphThread:
     async def aclose(self) -> None:
         return None
 
-    async def _config(self, ctx: BrainContext, thread_id: str, tripwire: Any) -> Any:
+    async def _config(self, ctx: BrainContext, thread_id: str, run_id: str, tripwire: Any) -> Any:
         from langchain_core.runnables.config import merge_configs
 
         own = self._brain.config
         given: Any = (await _maybe_await(own(ctx.call)) if callable(own) else own) or {}
         return merge_configs({"configurable": {"easyv2v_deps": ctx.call.deps}}, given,
-                             {"configurable": {"thread_id": thread_id}, "callbacks": [tripwire]})
+                             {"configurable": {"thread_id": thread_id}, "callbacks": [tripwire], "metadata": {_RUN_KEY: run_id}})
 
-    async def _roll_back(self, config: Any, thread_id: str, before: Any) -> None:
+    async def _roll_back(self, run_id: str, thread_id: str, before: Any) -> None:
         """Make the state before the run the newest one again. Otherwise the thread ends in a tool call without a result."""
         if before is not None and before["configurable"].get("checkpoint_id"):
+            await self._roll_back_subgraphs(run_id, thread_id)
             await self._brain.graph.aupdate_state(before, None, as_node="__copy__")
             return
         try:
@@ -150,11 +166,30 @@ class _LangGraphThread:
         except NotImplementedError:                        # a saver that cannot forget: the conversation goes on under
             self._spoilt += 1                              # another thread id, as long as this thread object lives
 
+    async def _roll_back_subgraphs(self, run_id: str, thread_id: str) -> None:
+        """The same for each subgraph with a memory of its own (checkpointer=True), whose name has no task id. The saver finds
+        the checkpoints of this run by its id: reading a long conversation as a whole would take seconds."""
+        from langgraph.checkpoint.base import empty_checkpoint
+
+        saver, first = self._brain.saver, dict[str, str]()       # the oldest checkpoint of this run, by subgraph
+        async for saved in saver.alist({"configurable": {"thread_id": thread_id}}, filter={_RUN_KEY: run_id}):
+            name, id = saved.config["configurable"].get("checkpoint_ns", ""), saved.checkpoint["id"]
+            if name and ":" not in name:
+                first[name] = min(id, first.get(name, id))
+        for name, id in first.items():
+            state: Any = empty_checkpoint()
+            metadata = {"source": "fork", "step": -1, "parents": {}}
+            where = {"configurable": {"thread_id": thread_id, "checkpoint_ns": name}}
+            async for saved in saver.alist(where, before={"configurable": {"checkpoint_id": id}}, limit=1):
+                state = {**saved.checkpoint, "id": state["id"], "ts": state["ts"]}
+                where, metadata = saved.parent_config or where, {**saved.metadata, "source": "fork"}
+            await saver.aput(where, state, metadata, {})
+
     async def _answer(self, value: Any, config: Any, ctx: BrainContext, tripwire: Any) -> Answer:
         from langgraph.types import Command
 
         while True:
-            token = _gateway.set(ctx.tools)
+            token, kept = _gateway.set(ctx.tools), _handoffs.set(self._handoffs)
             try:
                 result = await self._brain.graph.ainvoke(value, config)
             except Exception:
@@ -163,6 +198,7 @@ class _LangGraphThread:
                 result = None
             finally:
                 _gateway.reset(token)
+                _handoffs.reset(kept)
             if tripwire.ended is not None:                 # refused: this kind of agent stops as a whole
                 ended: Answer = tripwire.ended
                 return ended
@@ -306,7 +342,11 @@ def _gate_class() -> Any:
 
             if isinstance(ruling, Deny):
                 return message(ruling.reason, "error")
+            handoffs, same = _handoffs.get(), f"{name}/{json.dumps(call['args'], sort_keys=True, default=str)}"
             if isinstance(ruling, Replayed):
+                if handoffs and same in handoffs:          # its text says that the graph moved; a repeat moves nothing
+                    return message(f"{name} was already called in this request. It was not run again, and nothing was handed over now.",
+                                   "error")
                 return message(ruling.result)
             if ruling.arguments is not None:
                 request = request.override(tool_call={**call, "args": dict(ruling.arguments)})
@@ -322,8 +362,10 @@ def _gate_class() -> Any:
                     raise
                 finally:
                     _in_gate.reset(token)
-                if getattr(returned, "status", None) == "error":
-                    raise _ToolFailure(_text(returned), returned)
+                if _failed(returned, call["id"]):
+                    raise _ToolFailure(str(_recorded(returned)), returned)
+                if handoffs is not None and _is_command(returned) and returned.goto:
+                    handoffs.add(same)
                 return _recorded(returned)
 
             try:
@@ -341,11 +383,28 @@ def _recorded(returned: Any) -> Any:
     """What the task ledger keeps of a tool's outcome, and what a repeated call gets."""
     if isinstance(returned, list):
         return "\n".join(str(_recorded(item)) for item in returned)
-    update = getattr(returned, "update", None)
-    if hasattr(returned, "goto") and hasattr(returned, "resume"):      # a Command: the tool messages it carries
-        messages = update.get("messages") or () if isinstance(update, Mapping) else ()
-        return "\n".join(_text(item) for item in messages) or "done"
+    if _is_command(returned):                              # the tool messages it carries
+        return "\n".join(map(_text, _messages(returned))) or "done"
     return returned.content if hasattr(returned, "content") else returned
+
+
+def _is_command(returned: Any) -> bool:
+    return hasattr(returned, "goto") and hasattr(returned, "resume")
+
+
+def _messages(command: Any) -> list[Any]:
+    update = command.update
+    messages = update.get("messages") if isinstance(update, Mapping) else None
+    return list(messages) if isinstance(messages, list | tuple) else [messages] if messages else []
+
+
+def _failed(returned: Any, call_id: str | None) -> bool:
+    """Does the tool's own message say that it failed? A Command may also carry older messages of the conversation."""
+    if isinstance(returned, list):
+        return any(_failed(item, call_id) for item in returned)
+    if _is_command(returned):
+        return any(getattr(item, "tool_call_id", None) == call_id and _failed(item, call_id) for item in _messages(returned))
+    return getattr(returned, "status", None) == "error"
 
 
 # ---- the gate as a tripwire ------------------------------------------------------------------------------
@@ -396,7 +455,7 @@ def _tripwire(gateway: ToolGateway) -> Any:
                 raise ToolRefused(self.ended.text)
 
         def on_tool_end(self, output: Any, *, run_id: Any, **kwargs: Any) -> None:
-            self._finished(run_id, getattr(output, "status", None) != "error", _recorded(output))
+            self._finished(run_id, not _failed(output, self._open.get(run_id)), _recorded(output))
 
         def on_tool_error(self, error: BaseException, *, run_id: Any, **kwargs: Any) -> None:
             if isinstance(error, GraphBubbleUp):

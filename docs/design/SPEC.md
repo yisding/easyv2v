@@ -713,7 +713,7 @@ A write that has been admitted is allowed to finish even when its agent run is c
 
 The framework extras are pointless if you already have the framework; imports happen only inside the adapter file. The floors are the versions the adapter hooks were verified against (5.8). "Oldest supported" in CI means exactly these floors until a lower version passes `BrainContract`.
 
-**Package root: 2,658 lines**
+**Package root: 2,793 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
@@ -722,7 +722,7 @@ The framework extras are pointless if you already have the framework; imports ha
 | `_lazy.py` | 24 | `lazy()`: names of a package that are imported when they are first used |
 | `errors.py` | 260 | Code registry, `EasyV2VError`, `Issue`, every E/W code with cause and fix |
 | `types.py` | 138 | `Strength`, `LatencyClass`, `LatencyCost`, `Grade`, `Confidence`, `Floor`, `FloorState`, `Turn`, `TaskStatus`, `Told`, `ActionRecord`, `TaskRecord` |
-| `text.py` | 476 | Normalising, key words, word error rate, token estimate, sentence split, language names; per-language stop, status-question, yes/no, promise, claim, correction, farewell and backchannel phrase tables; the pure phrase detectors |
+| `text.py` | 611 | Normalising, key words, word error rate, token estimate, sentence split, language names; per-language stop, status-question, yes/no, promise, claim, correction, farewell and backchannel phrase tables; the pure phrase detectors |
 | `events.py` | 244 | `Event` base, public event dataclasses and their journal names |
 | `view.py` | 287 | `ConversationView`, `Facts`, `CallHandle`, `current_call()`, `bind_call()` and the ContextVar |
 | `profiles.py` | 88 | `Profile`, `FAST`, `BALANCED`, `STRICT`, `BridgePolicy`, `IdlePolicy`, `Limits` |
@@ -738,22 +738,22 @@ The framework extras are pointless if you already have the framework; imports ha
 | `audio/resample.py` | 151 | `Resampler`: streaming FIR for 24->8, 24->16, 48->24, 8->16, 16->24; uses soxr when installed |
 | `audio/vad.py` | 54 | `EnergyVad`: energy VAD with hysteresis and an adaptive floor |
 
-**playback/: 1,313 lines**
+**playback/: 1,324 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
 | `playback/gate.py` | 82 | `Gate`, `Claim`, segment watermark |
-| `playback/ledger.py` | 547 | `PlaybackLedger`: sample fates, playback epochs, transcript anchoring, heard text, clip progress |
-| `playback/player.py` | 684 | `Player`: segmentation, playout queue, lead control, adaptive reserve, hold delay line, ducking, clip playout, format conversion to the transport |
+| `playback/ledger.py` | 553 | `PlaybackLedger`: sample fates, playback epochs, transcript anchoring, heard text, clip progress |
+| `playback/player.py` | 689 | `Player`: segmentation, playout queue, lead control, adaptive reserve, hold delay line, ducking, clip playout, format conversion to the transport |
 
-**models/: 2,563 lines**
+**models/: 2,566 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
 | `models/protocol.py` | 253 | `SessionSetup`, `ModelOp` family, `ModelEvent` family, `ModelLink`, `VoiceModel`, `WireTap` |
 | `models/capabilities.py` | 195 | `Channel`, `Capabilities`, `Slot`, `Setting`, `Behaviour`, `ModelRow` |
 | `models/table.py` | 407 | **The one capability and behaviour table**: shipped rows, `resolve()` (overrides, thinking level, format negotiation, range validation), name registry, family rows for unknown names |
-| `models/socket.py` | 276 | JSON WebSocket engine: two-lane writer (control first), reader, wire tap, failure classes, `Connector` seam for fakes |
+| `models/socket.py` | 279 | JSON WebSocket engine: two-lane writer (control first), reader, wire tap, failure classes, `Connector` seam for fakes |
 | `models/gpt_live.py` | 249 | GPT-Live link: start, event decode, ack correlation, expiry notice, close |
 | `models/gpt_live_wire.py` | 255 | Pure encode of each `ModelOp` and decode of each server event; tolerant parsing |
 | `models/gemini_bidi.py` | 486 | gemini-live-1 link: setup, tool-name repair, idle reporting, GoAway, resumption handle, close codes. It keeps no timers: joining sibling results and the inline-answer deadline are the bridge's |
@@ -767,23 +767,23 @@ The framework extras are pointless if you already have the framework; imports ha
 | `prompts/voice.py` | 169 | Per-family voice prompt builder: GPT-Live three policy headings, Google's section order, exact duplex strings; versioned text |
 | `prompts/text.py` | 342 | Every built-in wrapper string (5.10), one pure function each; agent addendum and task rendering |
 
-**steering/: 3,270 lines**
+**steering/: 3,290 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
-| `steering/directives.py` | 288 | `Directive` family and internal kinds, `Kind`, `Expect` and its builders (`mentions`, `matches`, `conveys`, `words_of`, `never`, `judged`); re-exports `Clip` |
+| `steering/directives.py` | 298 | `Directive` family and internal kinds, `Kind`, `Expect` and its builders (`mentions`, `matches`, `conveys`, `words_of`, `never`, `judged`); re-exports `Clip` |
 | `steering/receipts.py` | 634 | `ReceiptState`, `Evidence`, `derive()`, `Receipt`, `ReceiptRecord`, `ReceiptBook`, `SteerTiming` |
 | `steering/planner.py` | 797 | Pure `plan()` and `lower()`; `lowering_table()`; `latency_table()` and its `MECHANISMS` data |
 | `steering/floor.py` | 253 | `FloorTracker`: who has the floor, has the model committed, the three settle edges |
 | `steering/delivery.py` | 280 | The delivery timing engine: slots, caps, keys, coalescing, ack, speech and gate protection |
-| `steering/verify.py` | 414 | Evidence windows, spoken check, retry, `otherwise` |
+| `steering/verify.py` | 424 | Evidence windows, spoken check, retry, `otherwise` |
 | `steering/store.py` | 109 | Directives in force, keyed notes, state card, `DesiredState` |
 | `steering/stages.py` | 319 | `Stage`, `Exit`, `StageMachine`, guards, graph validation |
 | `steering/api.py` | 176 | `Steering` (`session.steer`), thread hand-over |
 
 **oversight.py: 696 lines** (single module): director runner (functions and objects), staleness, budget, `agent_director`; monitor runner, arming, chunk-safe matching, inline-check timing, the stop-phrase reflex. It owns no claim, promise or untranscribed-speech check: those have one owner each (5.11).
 
-**bridge/: 3,400 lines**
+**bridge/: 3,380 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
@@ -792,10 +792,10 @@ The framework extras are pointless if you already have the framework; imports ha
 | `bridge/request.py` | 140 | Transcript cursor and request rebuilding; `BrainTask` construction |
 | `bridge/recovery.py` | 216 | Missed hand-off sweep, late adoption; the only owner of `PromiseUnbacked` and `ClaimUnbacked` |
 | `bridge/results.py` | 598 | Answer envelope, hold and delivery, told tracking, one re-offer; waiting policy (silent progress, the spoken update and its re-offer, waiting clip, truth table selection) |
-| `bridge/approvals.py` | 311 | Questions to the caller: ask, make sure it was heard with its values, read the reply, fail closed |
-| `bridge/gateway.py` | 786 | `Gateway`: admission pipeline, commit guard, shielded writes, idempotency records |
+| `bridge/approvals.py` | 286 | Questions to the caller: ask, make sure it was heard with its values, read the reply, fail closed |
+| `bridge/gateway.py` | 791 | `Gateway`: admission pipeline, commit guard, shielded writes, idempotency records |
 
-**brains/: 1,760 lines**
+**brains/: 1,819 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
@@ -805,21 +805,21 @@ The framework extras are pointless if you already have the framework; imports ha
 | `brains/_shared.py` | 109 | Private helpers of the three framework adapters: the request text, per-call deps, approval and refusal mapping, the answer of a framework run |
 | `brains/openai_agents.py` | 379 | OpenAI Agents SDK: gated clone, staged session, approval resume |
 | `brains/pydantic_ai.py` | 218 | PydanticAI: gate capability, deferred-approval handler, message history, steer |
-| `brains/langgraph.py` | 549 | LangGraph threads, checkpoint fork on cancel, `interrupt()` bridge, `EasyV2VGate` middleware, tripwire; LangChain runnables |
+| `brains/langgraph.py` | 608 | LangGraph threads, checkpoint fork on cancel, `interrupt()` bridge, `EasyV2VGate` middleware, tripwire; LangChain runnables |
 
-**session/: 4,918 lines**
+**session/: 4,982 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
 | `session/ports.py` | 160 | `Input` family, `Runtime` protocol, `Parts` (concrete classes named under `TYPE_CHECKING` only) |
-| `session/core.py` | 1619 | `Core`: the single synchronous state owner; input routing in the fixed orders of section 6 |
+| `session/core.py` | 1623 | `Core`: the single synchronous state owner; input routing in the fixed orders of section 6 |
 | `session/options.py` | 116 | What the options of a call may be: one check for `VoiceApp` and `Session`; the profiles by name |
-| `session/session.py` | 720 | Public `Session`: assembly of parts, tasks, subscriptions, report |
+| `session/session.py` | 730 | Public `Session`: assembly of parts, tasks, subscriptions, report |
 | `session/speech.py` | 755 | Barge-in, silence, correct, clip sequences, resume rule; the only owner of untranscribed-speech handling |
 | `session/call.py` | 244 | Greeting, idle policy, end call, farewell backstop, limits, clip replay |
-| `session/link.py` | 803 | `LinkSupervisor`: connect, retry, planned and unplanned replacement, rebase, compaction re-assertion, no-reply watchdog |
+| `session/link.py` | 844 | `LinkSupervisor`: connect, retry, planned and unplanned replacement, rebase, compaction re-assertion, no-reply watchdog |
 | `session/uplink.py` | 159 | Clocked caller audio, silence pacer, format conversion, backlog trim, caller VAD |
-| `session/lifecycle.py` | 342 | Start order, the eight-step stop, budgets, owned task set |
+| `session/lifecycle.py` | 351 | Start order, the eight-step stop, budgets, owned task set |
 
 **journal/: 920 lines**
 
@@ -828,16 +828,16 @@ The framework extras are pointless if you already have the framework; imports ha
 | `journal/writer.py` | 313 | JSONL writer (queue plus writer thread) and reader, redaction, degradation |
 | `journal/metrics.py` | 607 | Every latency and hand-off figure, percentiles, `SessionReport`, lane rendering for demo, replay and console |
 
-**transports/: 1,236 lines** (plus `transports/playground.html`, about 300 lines, not counted)
+**transports/: 1,286 lines** (plus `transports/playground.html`, about 300 lines, not counted)
 
 | File | Lines | Purpose |
 |---|---|---|
-| `transports/protocol.py` | 75 | `Transport`, `TransportInfo`, `Playhead`, events |
-| `transports/memory.py` | 268 | In-process transport with a virtual playout clock, scriptable faults and a ground-truth record |
+| `transports/protocol.py` | 77 | `Transport`, `TransportInfo`, `Playhead`, events |
+| `transports/memory.py` | 291 | In-process transport with a virtual playout clock, scriptable faults and a ground-truth record |
 | `transports/local.py` | 242 | Microphone and speaker, echo profiles |
-| `transports/browser.py` | 319 | Browser WebSocket protocol with played-position reports |
-| `transports/twilio.py` | 151 | Media Streams, marks, stream tokens, signature check, TwiML |
-| `transports/server.py` | 181 | One port for page, health, TwiML and WebSockets; bind guard; capacity |
+| `transports/browser.py` | 332 | Browser WebSocket protocol with played-position reports |
+| `transports/twilio.py` | 160 | Media Streams, marks, stream tokens, signature check, TwiML |
+| `transports/server.py` | 184 | One port for page, health, TwiML and WebSockets; bind guard; capacity |
 
 **cli/: 1,003 lines**
 
@@ -862,7 +862,7 @@ The framework extras are pointless if you already have the framework; imports ha
 | `testing/rehearse.py` | 261 | Synchronous harness over a virtual loop, timeline on failure |
 | `testing/scenario.py` | 49 | Run a scenario N times: pass rates with intervals, graded on ledger state |
 
-**Total: 24,745 lines of library in 85 files, plus 2,396 lines of shipped test kit in 10 files: 27,141 lines in 95 files.** These are the present sizes, `__init__.py` files included; the line budgets of the plan were first estimates and have been replaced. The library is about twice as large as that plan; the session, the bridge and steering grew most.
+**Total: 25,067 lines of library in 85 files, plus 2,396 lines of shipped test kit in 10 files: 27,463 lines in 95 files.** These are the present sizes, `__init__.py` files included; the line budgets of the plan were first estimates and have been replaced. The library is about twice as large as that plan; the session, the bridge and steering grew most.
 
 The sizes are a record, not a gate.
 
@@ -1072,6 +1072,7 @@ def normalise(text: str) -> str: ...                                  # case, pu
 def number_words_to_digits(text: str, language: str = "en") -> str: ...   # one spelling per number: words, "5th", "$45", "4 7 1 9"
 def key_words(text: str, language: str = "en") -> list[str]: ...      # numbers, names, long non-stop words
 def key_values(text: str, language: str = "en") -> list[str]: ...     # of these, the numbers and names
+def clashes(told: str, heard: str, language: str = "en") -> bool: ...  # "three AM" for "3 PM", "two bookings" for "one booking"
 def wer(reference: str, hypothesis: str) -> float: ...
 def estimate_tokens(text: str) -> int: ...                            # conservative: never below the true count
 def sentences(text: str) -> list[str]: ...
@@ -1697,7 +1698,9 @@ class Transport(Protocol):
     def clear(self) -> Playhead: ...                 # synchronous: drop unplayed audio; returns the FINAL head of the epoch it
                                                      # ended; the next write() is at cursor 0 of epoch + 1
     async def perform(self, action: str, **args: Any) -> None: ...
-    async def close(self) -> None: ...
+    async def close(self) -> None: ...               # also called after an open() that failed or was cancelled: safe then too
+    # optional (not part of the Protocol): async def gone(self) -> TransportClosed: returns when the caller has left. It may be
+    # awaited before open(); without it a hang-up is noticed only once the provider has connected
     # optional, test transports only (not part of the Protocol): def ground_truth(self) -> str | None
 ```
 
@@ -2042,7 +2045,7 @@ The internal spoken kinds (`AnswerLine`, `QuestionLine`, `StatusLine`, `Greeting
 
 **Re-offers are plain trusted tells.** `reoffer_answer` and `reoffer_tell` contain no agent text (the answer is already in the model's context), so they are issued as a trusted, unbound `ReofferLine` and routed by `plan()` through `unprompted_via` like any other tell: the rule channel on the 1.2 row, commentary on the 1.1 row, a speech request on Gemini.
 
-**`conveys(text)`**, the default check for `tell` and agent answers, looks for the *key words* of the text: numbers (one spelling each: "four seven one nine" is "4719", "$45" is "forty-five dollars"), capitalised names, and words of five letters or more that are not in the language's stop list. Every number and name, and at least half of the others, must appear in one heard utterance. If the text has no key words ("All sorted."), any heard utterance of three words or more that starts after placement counts, with `confidence=low`. It can miss a good paraphrase; the cost is one repeated line, and `expect=` replaces the rule. With no phrase table for the session's `language`, `conveys` falls back to numbers and names only and `SessionStarted` says so.
+**`conveys(text)`**, the default check for `tell` and agent answers, looks for the *key words* of the text: numbers (one spelling each: "four seven one nine" is "4719", "$45" is "forty-five dollars"), capitalised names, and words of five letters or more that are not in the language's stop list. Every number and name, and at least half of the others, must appear in one heard utterance. A heard line that contradicts the text in the part of the day ("three AM" for "3 PM") or in a "one" that means "a" ("two bookings" for "one booking") does not match; the same holds for `carries`. In a language that writes nouns with a capital (German), a line heard with all its numbers and at least half of its capitalised words ends `inconclusive`, not `failed`, and is not repeated. If the text has no key words ("All sorted."), any heard utterance of three words or more that starts after placement counts, with `confidence=low`. It can miss a good paraphrase; the cost is one repeated line, and `expect=` replaces the rule. With no phrase table for the session's `language`, `conveys` falls back to numbers and names only and `SessionStarted` says so.
 
 Two stricter and looser relatives are used by built-in lines. **`carries(values)`** requires *every* value (numbers normalised to digits, names as written) in one heard utterance; a spoken approval question uses it over the argument values substituted into the template, so "Refund on order 42?" does not count as having asked about 4,999 cents (6.8). `conveys` and `carries` ignore a possessive ending on both sides ("Dana's office" carries "Dana"), and `carries` skips a value that has no word in it; with no value left it accepts what `conveys` accepts for a text without key words. **`any_speech()`** accepts any heard utterance of at least three words; a `str` greeting uses it, because a greeting is paraphrased and its key words need not survive.
 
@@ -4313,8 +4316,10 @@ HEARD     that receipt is OBSERVED. "Heard at" = the moment the transcript piece
 REPLY     a buffered CALLER utterance counts if it STARTED at or after "heard at", and only if the transport's own
           VAD (where it has one) saw caller audio then. Earlier ones are discarded as not an answer
             no       contains a no-phrase or a stop phrase: counts at once
-            yes      the whole reply has at most 8 words, contains a yes-phrase, no no-phrase, no "but" / "except" /
-                     "instead", asks nothing, and brings no value and no "next", "other", "change" that the question lacked
+            yes      the whole reply has at most 8 words, contains a phrase of agreement, no no-phrase, no "but" / "except" /
+                     "instead", asks nothing, and every other word is in the question, is a synonym of its act (book,
+                     schedule, reserve) or is one of a short list of words that add nothing. A time counts as one value,
+                     a part of the day must agree with the question, and so must what a number counts ("7 people")
             other    unclear -> asked again `clarify` times, then denied
           a yes, an unclear reply and an open answer are read when the caller has been quiet for write_quiet_ms and the
           transcript for settle_quiet_ms, over the whole reply, late words included
@@ -4344,7 +4349,7 @@ The client holds the `DesiredState`: persona, briefing, stage, shared facts, dir
 | Compaction (`usage_ratio` falls by >= 0.2) | re-append the state card when the note slot opens; `ContextReasserted` | - | - |
 | No reply | - | `no_reply_s` (10 s) with no output after a caller turn that needs one (not a backchannel; no open task, question or clip; gate open): first one `nudge` (a request to speak), then, on a second miss, `Problem("no_reply")` and a rebase. A reply counts from the moment the caller's utterance began, because its transcript and the end of its sound may arrive after the reply; the wait starts again while the voice is audible | same, without the nudge (no text channel) |
 
-A **switch point** needs the voice and caller quiet for 300 ms, the model idle where it reports that, no exclusive claim, no open question and nothing owed.
+A **switch point** needs the voice and caller quiet for 300 ms, the model idle where it reports that, no exclusive claim, no open question and nothing owed, a reply to the caller included. Words that got no reply hold a planned replacement up for at most 10 s, or until its forced time.
 
 **While B is being prepared it is not the session.** Until it is installed: its `AudioOut` is counted FENCED and never played; a `WorkCall` from it is closed at once with `NOTHING_ASKED`; it is fed silence. Its seed is a snapshot, so the supervisor records the number of heard turns it contained and, at the switch (and likewise after a Bidi handle resume), issues **one note with the turns heard since**. It follows the rules of 6.4: on GPT-Live it leaves with the next activity, and on rows that do not hold notes on a quiet line at once. The supervisor keeps the **last non-None** resume token: `ResumeToken(None)` only means "this is not a safe moment to roll over" and never erases the stored handle.
 
@@ -4364,7 +4369,7 @@ A **switch point** needs the voice and caller quiet for 300 ms, the model idle w
 | caller audio during the gap | dropped, not replayed in a burst; the seed says "the line dropped; the last words may be missing" |
 | the greeting | never replayed |
 
-**The caller had just spoken.** If the caller spoke in the last 10 s and had no reply when the session was lost, with no open work or question, the new session is asked for it: one `nudge` by `unprompted_via`, or, on a row that takes no request to speak, a line in its prompt in place of "say nothing until the caller speaks".
+**A reply that is owed.** The caller is owed a reply if they spoke in the last 10 s and nothing came back, if their sound has no transcript yet (longer than `barge_confirm_ms`, before the loss or in the gap), or if the connection broke off the reply in mid-sentence; each only with no open work or question. However the old session ended, planned or not, the new one is asked for that reply: one `nudge` by `unprompted_via`, issued only when the line is quiet, the reply is still owed and no other spoken line is waiting. It is withdrawn if the caller speaks, work starts or a reply comes before it has left. On a row that takes no request to speak, a line in its prompt stands in place of "say nothing until the caller speaks".
 
 `rebase()` is the same planned path on demand, and the last resort of `correct` in `strict`. It is the only certain way to abort a full-duplex model.
 
@@ -4396,7 +4401,7 @@ Barge-in cannot split a transition: the whole of it is one synchronous call. An 
 
 ### 6.11 Start, greeting, idle, goodbye, teardown
 
-**Start order**: validate offline (`resolve()`, 5.3) -> open the journal -> connect the link and await its start ack, open the agent thread (`bridge.warm`), run a `briefing` loader and start `on_session` handlers (1.5 s head start each) in parallel -> open the transport with the negotiated formats -> start pump, reader and uplink -> greeting. The microphone opens last, so no audio piles up while the model connects and the caller never talks to an unready model. A failed start unwinds the earlier steps.
+**Start order**: validate offline (`resolve()`, 5.3) -> open the journal -> connect the link and await its start ack, open the agent thread (`bridge.warm`), run a `briefing` loader and start `on_session` handlers (1.5 s head start each) in parallel -> open the transport with the negotiated formats -> start pump, reader and uplink -> greeting. The microphone opens last, so no audio piles up while the model connects and the caller never talks to an unready model. While the provider connects, the session waits on the transport's optional `gone()`: a caller who hangs up then ends the call at once (`caller_left`), and `start()` raises E408. A failed start unwinds the earlier steps; `transport.close()` is also called after an `open()` that failed or was cancelled.
 
 **Greeting** (`session/call.py`): a `str` greeting is **what to say**, in the model's own words (2.1). It is sent once the uplink is running, as a `GreetingLine` on `greeting_via` (GPT-Live: `RequestSpeech` with no id, the text itself; Gemini: `RequestSpeech` with the tell wrapper; duplex: in the start prompt, with silence flowing). Its check is `any_speech()`: any assistant utterance of at least three words heard before the caller speaks. (The key-word check of an ordinary `tell` would fail a correct paraphrase such as "Bright Dental, how can I help?") No assistant audio within `greeting_deadline_s` (3 s; the first word normally takes 1.5-2 s): one retry. Still none: the greeting as a clip if it is one or `speaker=` exists, else `GreetingMissed`. **Worst-case opening silence is therefore about 6 s** before the fallback, and without a clip or `speaker=` the call then starts silent; a phone deployment should configure one. The caller speaking first cancels the greeting. A `Clip` or `Say(clip)` greeting is played by us and seeded as an assistant turn. A greeting that carries a disclosure should be a clip; the docs say so. The greeting never depends on the rule channel.
 
@@ -5296,7 +5301,7 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
 
 **Top-level exports** (lazy, snapshot-tested, 68 names): `VoiceApp, Session, SessionReport, ConversationView, Facts, current_call, Profile, FAST, BALANCED, STRICT, BridgePolicy, IdlePolicy, Limits, Stage, Exit, StageDecision, Clip, Note, Guide, Tell, Say, Silence, Correct, Directive, Expect, mentions, matches, conveys, words_of, never, judged, Receipt, ReceiptRecord, ReceiptState, Plan, Strength, LatencyClass, tool, ToolSpec, ToolRule, ToolCall, ToolRefused, Allow, Deny, AskCaller, end_call, Brain, BrainTask, BrainContext, BrainEvent, Progress, Answer, Question, Reply, TaskRecord, TaskStatus, Told, Director, DirectorPolicy, agent_director, GoToStage, StopWork, EndCall, Monitor, Speech, Block, Action, EasyV2VError`, plus the event classes through `easyv2v.events`. Model descriptors (`GPTLive`, `GeminiLive`, `GeminiDuplex`), `Slot` and the table live in `easyv2v.models`; explicit adapters, `stateless`, `tool_loop`, `ChatReply`, `ChatToolCall` and `register_brain` in `easyv2v.brains`; transports in `easyv2v.transports`; the test kit (`ScriptedVoiceModel`, `ScriptedBrain`, `Wait`, `Call`, `Ask`, `Caller`, `Fault`, the `on_*` builders, the assertions, `rehearse`, `run_scenario`) in `easyv2v.testing`. `direct_with` is not exported: the name is `agent_director`.
 
-**CI:** ruff, `mypy --strict`, import-linter, tests on Python 3.11 and the newest, the framework matrix on each extra's floor (section 4) and newest version, generated docs up to date, and a wheel installed in a clean environment that runs `easyv2v demo` with the network blocked.
+**CI:** ruff, `mypy --strict`, import-linter, tests on Python 3.11 and the newest, the framework matrix on each extra's floor (section 4) and newest version, the socket, transport and model tests on `websockets` 14.0, generated docs up to date, and a wheel installed in a clean environment that runs `easyv2v demo` with the network blocked.
 
 ---
 

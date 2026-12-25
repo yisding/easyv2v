@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from websockets.asyncio.server import serve as listen
 
-from easyv2v.errors import error
+from easyv2v.errors import EasyV2VError, error
 from easyv2v.transports import browser, twilio
 
 if TYPE_CHECKING:
@@ -169,8 +169,11 @@ class _Desk:
                 await self._on_call(transport)
             finally:
                 await transport.close()
-        except Exception:
-            _log.exception("a call ended with an error")
+        except Exception as failure:
+            if isinstance(failure, EasyV2VError) and failure.code == "EASYV2V_E408":
+                _log.info("a call ended before it had begun: %s", failure.message)       # most often the caller hung up
+            else:
+                _log.exception("a call ended with an error")
         finally:
             self._calls -= 1
 

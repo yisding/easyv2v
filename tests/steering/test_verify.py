@@ -515,3 +515,37 @@ def test_codes_and_prices_match_however_they_are_written() -> None:
         assert not d.words_of(text).match(wrong), text
         numbers = [word for word in key_words(text) if word[0].isdigit()]
         assert d.carries(numbers).match(said) and not d.carries(numbers).match(wrong), text
+
+
+def test_a_reworded_line_of_a_language_with_capital_nouns_is_not_a_miss() -> None:
+    def ends(text: str, said: str, language: str = "de") -> Receipt:
+        bench = Bench(BIDI)
+        bench.verifier = Verifier(bench.row, language)
+        told = bench.place(d.Tell(text, retry=0), 1.0)
+        bench.said(1, said, started=2.0, now=3.0)
+        bench.tick(5.0)
+        return told
+
+    line = "Die Lieferung kommt am Freitag, der Fahrer ruft vor der Ankunft an."
+    told = ends(line, "Ihr Paket kommt am Freitag, der Fahrer ruft Sie vorher an.")
+    assert told.state is S.INCONCLUSIVE and "noun" in told.why and "number" not in told.why
+    assert ends(line, "Wie kann ich Ihnen helfen?").state is S.FAILED
+    assert ends(line, line).state is S.OBSERVED
+    assert ends("Le atiende Marta y Ana", "Le atiende Marta.", "es").state is S.FAILED
+
+
+def test_a_contradiction_is_not_a_match() -> None:
+    assert not d.conveys("Your table is at 3 PM.").match("Your table is at three AM.")
+    assert not d.conveys("You have one booking.").match("You have two bookings.")
+    assert d.conveys("You have one booking.").match("You have a booking.")
+    assert not d.carries(["Friday", "15:00"]).match("Shall I book Friday at 3 AM?")
+    assert d.carries(["Friday", "15:00"]).match("Shall I book Friday at three in the afternoon?")
+
+
+def test_an_amount_is_compared_by_its_value() -> None:
+    for language, heard in (("en", "Shall I pay forty-nine dollars and ninety cents?"), ("fr", "Dois-je payer 49.90 euros ?"),
+                            ("fr", "Dois-je payer 49.9 euros ?")):
+        assert d.carries(["49.9"], language=language).match(heard), heard
+    assert d.carries(["49.90"], language="fr").match("Dois-je payer 49.9 euros ?")
+    for heard in ("Shall I pay forty-nine dollars and nine cents?", "Shall I pay 49 dollars?", "Shall I pay 149.90 dollars?"):
+        assert not d.carries(["49.9"]).match(heard), heard

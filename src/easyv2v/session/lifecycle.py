@@ -160,17 +160,26 @@ class Lifecycle:
         core, host = self._core, self._core.host
         until = loop_now() + HEAD_START_S
         self._opened()
-        for index, hook in enumerate(self.hooks):
-            host.spawn(f"hook:{index}", hook())
-        async with asyncio.TaskGroup() as group:
-            group.create_task(self._connect(until))
-            group.create_task(core.parts.bridge.warm(core.shell.conversation_id))
-        await self._head_start("hook:", until)
-        await self._open_transport()
-        self.transport_open = True
+        line = asyncio.create_task(self._watch_the_line(), name="line")
+        try:
+            for index, hook in enumerate(self.hooks):
+                host.spawn(f"hook:{index}", hook())
+            async with asyncio.TaskGroup() as group:
+                group.create_task(self._connect(until))
+                group.create_task(core.parts.bridge.warm(core.shell.conversation_id))
+            await self._head_start("hook:", until)
+            self.transport_open = True                                     # half open after a failure: close() ends that too
+            await self._open_transport()
+        finally:
+            line.cancel()
         for name, run in (("pump", self._pump), ("ingress", self._ingress), ("uplink", self._run_uplink)):
             self._pumps[name] = asyncio.create_task(self._guard(name, run()), name=name)
         core.begin_call()
+
+    async def _watch_the_line(self) -> None:
+        """Nobody reads the transport while the provider connects, which may take a minute. The caller may hang up."""
+        if gone := getattr(self._transport, "gone", None):
+            self._core.post(FromTransport(at=loop_now(), event=await gone()))
 
     async def _connect(self, until: float) -> None:
         """The first prompt carries the briefing, so the connection waits for its loader, but never longer than the budget."""

@@ -114,6 +114,8 @@ No signature changed. Each is written into the section named.
 ### Leaves (errors, text, tools, view, socket)
 
 - `stop_phrase`: "wait", "hold on", "hang on", "one second", "one moment", "be quiet", "shut up" are pause words: at most "begins", never "only". "only" already ignores fillers and repeats and needs under five words.
+- `reply_to` reads a reply with its question. Endings are ignored, and cancel, delete, remove, stop and end count as one act: "yes, cancel it" is a yes to "Shall I go ahead with cancelling the order?". "Cancel it" alone is unclear there. To a question that named no such act "yes, cancel it" is a no.
+- `carries()` compares an amount by its value: 49.9 is "49.90". The question to the caller shows 50.0 as "50".
 - `yes_no` fails closed: "okay", "fine", "do it" are a yes only alone; a stop phrase inside a reply is a no; "no problem" is unclear.
 - In a language without a phrase table `has_content_word` is true for any word; text without a word is a backchannel.
 - `Facts.on_change` always runs on the loop thread; the session calls the private `Facts._attach(loop)` at start.
@@ -126,6 +128,8 @@ No signature changed. Each is written into the section named.
 
 - `PlaybackLedger` keeps the constructor of 5.4; the player sets the sample rate through the private `_count_at(rate)`. `PlaybackLedger.fates()`, `Caller.hangs_up()`, `MemoryTransport(decoder=, faults=, network_ms=)`, `BrowserTransport(socket)` and `TwilioTransport(socket, stream_id, *, caller_id=None)` are part of the surface. The socket transports do not touch the socket in their constructors.
 - `PlayedText` confidence is MEDIUM when both the anchor and caller silence are missing; LOW only for the listed reasons and for text on rows without times or ids that may belong to the fenced sentence before it.
+- `MemoryTransport.gone()`, `BrowserTransport.gone()` and `TwilioTransport.gone()` are public. The socket is read from the first call of `gone()` or `open()`; caller audio older than 1 s is dropped at `open()`.
+- Twilio's placeholders for a withheld or unknown number ("Anonymous", "+266696687" and others) give `caller_id=None`, so such a call gets a conversation of its own.
 - `player.cut()` and `close()` also end a playing clip; after `clip_done` the EXCLUSIVE claim stays until released or expired. The hold counts from when a frame is due to play. `play_clip` raises E404 or E103 before anything is stopped.
 - An OFFSET edge comes only from `on_audio` and `on_generation_ended`; when frames just stop, `producing` turns false after 250 ms. The session ends the player's open generation when the link is lost, and passes caller transcripts to the player.
 - `serve()` raises E204 for a non-loopback host without `token=`, and in Twilio mode on every host without `auth_token=` or `token=`. Without a token the browser mode answers 403 on `/` and `/ws` when the `Host` header does not name this computer. `Caller.quiet(for_s=)` is caller silence; `says()` without `over=True` first waits for 300 ms without the voice.
@@ -154,6 +158,8 @@ No signature changed. Each is written into the section named.
 - A claim with no completed write behind it is unbacked, also in the agent's own answer (5.1).
 - The default status label is `running <tool>`. `ScriptedBrain` goes on after a refused `Call`.
 - `ToolControl.ABORT`: admission is one step without waiting. A synchronous gate or confirm function decides inline, also in an asynchronous node or a ToolNode (the private `Gateway._admit_now`); whatever still waits, an approver included, is refused with a `ToolDenied` event (rule `timeout`) and ends the run.
+- E107 for a `confirm=` template: parameter names are checked only when the top level of the tool's schema lists them all (it has `properties`, and no `$ref`, `allOf`, `anyOf`, `oneOf`, `patternProperties` or open `additionalProperties`). The template syntax is always checked.
+- LangGraph: every run carries the metadata key `easyv2v_run`, which a checkpointer stores with each checkpoint. A cancelled run is rolled back by it, also in subgraphs with a memory of their own. A checkpointer without async methods is E104.
 - `allow_ungated=` names are left out of `BrainInfo.ungated`. `question=` of `LangGraph()` may return a `Question`. `stateless()` uses the private `_windowed(turns)` of a built brain.
 - Surface beyond the class listings: `Gateway.ask(task_id, revision, question, *, tool=None, arguments=None)`, `Approvals.on_asking`, `TaskLedger.set_request`, the mutable `revision` of `for_task()`, the attributes `Bridge.patience / language`, `Results.language`, `RequestBuilder.stages / language`.
 
@@ -165,6 +171,7 @@ No signature changed. Each is written into the section named.
 - `assistant_started` is journaled when the first voiced frame is played. `hold_changed` milliseconds are increments.
 - A greeting counts as observed when anything is said in its window; its word count follows a short greeting.
 - On a later connection, rows with an app role get the state card and "Do not greet. Say nothing until the caller speaks or a result arrives." as the last seed message (6.9, 7.3); other rows keep them in the instructions. `report_from()` applies `answer_told` records. The session language goes into every setup. Startup clips are checked against the transport's formats.
+- The final report and the end of the journal are done in four threads of their own, so blocked synchronous tools cannot keep a finished call open.
 - An op for a link that is closing is dropped and journaled `unsent`.
 
 ### Models and probes
@@ -188,8 +195,8 @@ No signature changed. Each is written into the section named.
 ## Known limits
 
 What v0.1 does not do, or does only roughly. None of these makes a receipt, a told state or a report claim more than
-the evidence, with one exception: `conveys` does not notice a negation ("was not approved" for "was approved").
-Give `expect=` where that matters.
+the evidence, with one exception: `conveys` does not notice a negation ("was not approved" for "was approved"), nor values that
+change places ("March 10 at 5" for "March 5 at 10"). Give `expect=` where that matters.
 
 ### Not verified against the real thing
 
@@ -202,7 +209,8 @@ Give `expect=` where that matters.
 
 - Phrase tables (stop words, yes/no, promises, claims, farewells) exist for English only. In another language the phrase checks are off, every spoken confirmation counts as a no (W111), and `conveys` uses numbers and names. Number words are not known there: a line whose number was not heard as digits ends `inconclusive`, not `failed`, and is not repeated.
 - The token estimate is conservative by design but unproven against a tokenizer. Instruction and seed token limits are not checked before connecting; an oversize prompt is refused by the provider (E302).
-- `conveys` compares numbers in one spelling each. It knows "15:00" and "three pm", "09:30" and "nine thirty", but not "half past four", "twelve fifty" for $12.50, an ISO date read aloud, or "a day" for "1 day", and not a name that is written in one word and spoken in two. The line is then said once more.
+- `conveys` compares numbers in one spelling each. It knows "15:00" and "three pm", "09:30" and "nine thirty", "two oh four", "twenty twenty-six", "four point two five" and "BA 117", but not "half past four", "twelve fifty" for $12.50, a code with spelled-out letters ("A B 1 2 3 4"), an ISO date read aloud, or "a day" for "1 day", and not a name that is written in one word and spoken in two. The line is then said once more.
+- A yes with a word that easyv2v does not know is asked again and then denied: "yes, half past three", or "yes, March 5th" to a question that shows 2026-03-05. A yes that picks one of two values of the question counts as a yes: "yes, Monday" to "Shall I move it from Monday to Friday?". So does "yeah, right", and "yes, order it" to "Shall I cancel order 7?".
 - Thai is not split into words, so word matching is weak there.
 
 ### Tools and agents
@@ -215,6 +223,8 @@ Give `expect=` where that matters.
 - A synchronous tool, gate, guard or check that was cancelled or timed out keeps running in its thread; its result is dropped.
 - The argument check ignores JSON Schema keywords such as `pattern` and `format`.
 - Provider tools given to LangChain as plain dicts, tools bound to the model and tools of nested agents are not reported as ungated. `LangGraph()` has no `output=`: a state without `messages` is answered with its JSON. LangChain logs each tripwire refusal at WARNING.
+- Two calls at the same time with one `conversation_id` are not kept apart: with a LangGraph checkpointer, a request of one call fails while a tool of the other is still running.
+- A LangGraph handoff tool (`Command(goto=...)`) hands over once per request unless it has `ToolRule(repeatable=True)`. Without `EasyV2VGate` a repeat ends the run with the stored text of the first call.
 - `end_call` needs `behaviour={"allow_writes": True}` on a row that does not allow writes.
 
 ### Timing and evidence
@@ -228,16 +238,17 @@ Give `expect=` where that matters.
 - `scripted/turn-based` does not keep two requests to speak apart: a `tell` in the same moment as the greeting may count as sent twice, although the caller hears it once.
 - `EnergyVad` can report a false offset for quiet speech without dips.
 - A note or an untrusted guide issued on a quiet GPT-Live line waits for the next activity. On Bidi with `stage_via="none"` new tools reach the model with the next instruction update.
+- On the duplex row, caller speech shorter than 1.2 s that was lost with a connection and never got a transcript is not known to need a reply. A connection lost within 250 ms after a complete reply looks like a reply that was cut off: the caller may hear it again.
 - `CallerTurn` (manual turns) is never requested.
 - After a close with 1007 the last written message is blamed and not sent again; an older message may have been at fault.
 - `Turn.started_at` is loop time while `Event.at` is session time.
 - "Explained" silence accepts any line heard since the caller's last words while a task is open. `recovery_missed` is a keyword heuristic and misses paraphrases. A reply that is never matched to a caller turn is not counted as missing in the first-word figure.
-
 - After `generationComplete` a monitor on Bidi sees late text only at `turnComplete`, `interrupted` or a tool call.
 
 ### Operations
 
 - An unauthenticated socket can hold a call slot for up to 10 s. Per-call bookkeeping is not trimmed during a call, and the conversation view is built again for each piece of transcript, so its cost grows with the length of the call.
+- With a provider that accepts connections and never answers, a caller who stays on the line hears nothing for up to about 80 s (six attempts of 12 s and the waits between them) before E303.
 - `check()` and `easyv2v doctor` validate against the local transport only; option errors of `serve()` appear after the banner.
 - The live console prints a silence when it ends and has no "holding the answer" line.
 - `rehearse()` sets the running loop through a private asyncio function; nested rehearsals are unsupported. `vox.decode` joins a repeated word across two utterances unless the encoder alternates.

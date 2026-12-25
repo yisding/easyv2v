@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from easyv2v.session.ports import Parts, Runtime
     from easyv2v.steering.receipts import Receipt
     from easyv2v.steering.store import DesiredState
-    from easyv2v.types import Turn
+    from easyv2v.types import FloorState, Turn
 
 RETRY_S = (0.0, 0.25, 0.5, 1.0, 2.0, 4.0)        # the wait before each attempt; then E303
 STABLE_S = 10.0                                  # a link that lived this long gives the retry budget back
@@ -67,6 +67,7 @@ NO_GREETING = "Do not greet. Say nothing until the caller speaks or a result arr
 LINE_DROPPED = "The line dropped for a moment; the caller's last words may be missing."
 SAY_AGAIN = "The line dropped for a moment: if you did not get their last words, ask the caller to repeat them."
 ANSWER_NOW = "Do not greet. The caller is waiting for your reply: answer their last words now, or ask them to repeat them."
+_SPOKEN = (Kind.TELL, Kind.SAY, Kind.ANSWER, Kind.QUESTION, Kind.STATUS)
 _TRANSIENT = ("EASYV2V_E301", "EASYV2V_E303")    # connect() errors that are worth another attempt
 
 
@@ -151,6 +152,9 @@ class LinkSupervisor:
         self._words_from = 0.0                           # when the caller's newest utterance began
         self._owed_since: float | None = None            # the caller said something and nothing came back
         self._nudged = False
+        self._nudge: Receipt | None = None
+        self._ask = False                                # this session took over an owed reply: ask for it once
+        self._last_try = False                           # ... and leave it at that
         self.fenced_ms = 0                               # audio of links that were not (yet) the session; never played
 
     # ---- what the session uses ----
@@ -314,6 +318,7 @@ class LinkSupervisor:
                                         ReceiptState.EXPIRED):
                 self._runtime.emit(ContextReasserted(reason="the provider compacted its context", cause=self._card.id))
             self._card = None
+        self._listen(now)
         self._advance(now)
         if self._live is not None:
             self._watch_reply(now)
@@ -458,7 +463,7 @@ class LinkSupervisor:
         self._parts.bridge.on_link_replaced(now)
         self._settle_held(now)
         self._catch_up(slot, now)
-        self._ask_for_the_reply(planned, now)
+        self._take_over_the_reply(planned, now)
         how: Literal["resume", "reseed", "rollover", "rebase"] = (
             "resume" if slot.resumed else planned.how if planned is not None else "reseed")
         self._runtime.emit(LinkRestored(how=how, gap_ms=gap_ms))
@@ -493,27 +498,35 @@ class LinkSupervisor:
         if not slot.resumed and slot.shape != _shape(desired):
             self._runtime.issue(self._state_card(desired))
 
-    def _ask_for_the_reply(self, planned: _Planned | None, now: float) -> None:
-        """The caller spoke, and the session that heard it is gone. The new one was told to wait for the caller, so without
-        a request both sides would wait. A caller who is still talking will be answered anyway."""
+    def _take_over_the_reply(self, planned: _Planned | None, now: float) -> None:
+        """The session that owed the caller a reply is gone. The new one was told to wait for the caller, so without a
+        request both sides would wait. _watch_reply() makes it, if nothing else has answered them by then."""
+        self._listen(now)                                # words of this very moment were said to the old session
         last_try = planned is not None and planned.reason == _NO_REPLY
-        calm = planned is not None and not last_try and now < planned.force_at           # replaced at a switch point
-        if calm or not (last_try or self._reply_owed()):
-            return
-        self._owed_since, self._nudged = None if last_try else now, False
-        if not self._runtime.floor().caller_talking and self._behaviour.unprompted_via.value != "none":
-            self._nudged = True
-            self._runtime.issue(IdleLine(f"{wrappers.nudge(self._runtime.tag)} {SAY_AGAIN}", key="nudge", source="runtime"))
+        can_ask = self._behaviour.unprompted_via.value != "none"             # else its prompt has asked already
+        owed = last_try or self._reply_owed()
+        self._forget_the_nudge("a new session took over")
+        if owed:
+            self._ask, self._last_try, self._nudged = can_ask, last_try, False
+            self._owed_since = now if can_ask or not last_try else None
+            self._words_from = now                       # nothing that was heard so far is a reply
 
     def _reply_owed(self) -> bool:
         """The caller said something, nothing came back, and nobody is working on it or asking them something."""
-        return (self._owed_since is not None and not self._runtime.floor().work_open
+        floor = self._runtime.floor()
+        return ((self._owed_since is not None or self._sound_unanswered(floor)) and not floor.work_open
                 and self._parts.approvals.open_question is None)
+
+    def _sound_unanswered(self, floor: FloorState) -> bool:
+        """The caller spoke and nothing came back, whether or not there is a transcript: the session may have taken it along."""
+        return floor.turn == "undecided" and (floor.voice_heard_at is None or floor.voice_heard_at < self._words_from)
 
     def _settle_in_flight(self, now: float) -> None:
         """What was written to the old link and has not ended (the table in 6.9). The receipt book decides which spoken
         lines are worth one more try and puts them back to HELD; here they get back into the delivery queue."""
-        receipts = self._parts.receipts
+        receipts, floor = self._parts.receipts, self._runtime.floor()
+        if floor.model_speaking and floor.turn == "committed":       # its reply breaks off in mid-sentence
+            self._owed_since = self._words_from = now
         in_flight = [receipt for receipt in receipts.open_receipts()
                      if receipt.state in (ReceiptState.SENT, ReceiptState.ACKED)]
         for receipt in in_flight:
@@ -651,7 +664,7 @@ class LinkSupervisor:
         floor, parts = self._runtime.floor(), self._parts
         if (floor.caller_talking or floor.voice_audible or floor.caller_quiet_s < QUIET_S or floor.voice_quiet_s < QUIET_S
                 or floor.model_idle is False or floor.gate != "open" or floor.turn == "undecided" or floor.ack_owed
-                or floor.speech_owed or parts.approvals.open_question is not None):
+                or floor.speech_owed or parts.approvals.open_question is not None or self._reply_owed()):
             return False
         task = parts.ledger.active
         if task is not None and parts.ledger.write_in_flight(task.id):
@@ -679,13 +692,22 @@ class LinkSupervisor:
 
     def _answered(self) -> None:
         if not self._runtime.floor().caller_talking:
-            self._owed_since, self._nudged = None, False
+            self._nothing_owed()
 
-    def _watch_reply(self, now: float) -> None:
-        """Is the caller owed a reply? Where the row sets a limit, no output for that long means: one nudge, then a new
-        session. A reply counts from the moment the caller's utterance began, because the transcript of the utterance and
-        the end of its sound may both arrive after the reply has."""
-        floor, limit = self._runtime.floor(), self._behaviour.no_reply_s.value
+    def _nothing_owed(self) -> None:
+        self._owed_since, self._nudged = None, False
+        self._forget_the_nudge("the caller has had a reply")
+
+    def _forget_the_nudge(self, why: str) -> None:
+        self._ask = self._last_try = False
+        nudge, self._nudge = self._nudge, None
+        if nudge is not None and nudge.state is ReceiptState.HELD:
+            nudge.withdraw(why)
+
+    def _listen(self, now: float) -> None:
+        """Is the caller owed a reply? It counts from the moment the caller's utterance began, because the transcript of the
+        utterance and the end of its sound may both arrive after the reply has."""
+        floor = self._runtime.floor()
         if floor.caller_talking and not self._caller_on:
             self._words_from = now
         self._caller_on = floor.caller_talking
@@ -695,25 +717,44 @@ class LinkSupervisor:
                 self._words_from = now                   # our voice detector missed them
             if not first:
                 self._owed_since, self._nudged = now, False
-        if floor.voice_heard_at is not None and floor.voice_heard_at >= self._words_from:
-            self._owed_since, self._nudged = None, False
+                self._forget_the_nudge("the caller has said something new")
+        if self._live is None:                           # what was said into the gap reaches nobody
+            if self._sound_unanswered(floor):
+                self._owed_since = now
+        elif floor.voice_heard_at is not None and floor.voice_heard_at >= self._words_from:
+            self._nothing_owed()
+
+    def _watch_reply(self, now: float) -> None:
+        """No reply: a session that took over is asked for it as soon as the line is quiet. Where the row sets a limit, no
+        output for that long means: one nudge, then a new session."""
+        floor, limit = self._runtime.floor(), self._behaviour.no_reply_s.value
         if self._owed_since is None:
             return
-        if (floor.caller_talking or floor.voice_audible or floor.work_open or floor.gate != "open"
-                or self._parts.approvals.open_question is not None or (self._planned is not None and self._planned.opens_at <= now)):
+        if floor.work_open or self._parts.approvals.open_question is not None:       # their reply comes from there
+            self._forget_the_nudge("the caller's words are being dealt with")
+            self._owed_since = now
+        elif floor.caller_talking or floor.voice_audible or floor.gate != "open":
             self._owed_since = now                       # somebody else's turn, or our own audio: the wait starts again
+        elif self._ask and floor.floor is Floor.QUIET and not floor.speech_owed and not self._line_waits():
+            self._send_nudge(f" {SAY_AGAIN}", now)
         elif now - self._owed_since >= (OWED_S if limit is None else limit):
-            if limit is None:                            # this model is trusted to know when there is nothing to say
-                self._owed_since = None
-                return
-            if not self._nudged and self._behaviour.unprompted_via.value != "none":
-                self._nudged, self._owed_since = True, now
-                self._runtime.issue(IdleLine(wrappers.nudge(self._runtime.tag), key="nudge", source="runtime"))
-                return
-            self._owed_since, self._nudged = None, False
-            self._runtime.emit(Problem(code="no_reply", message=f"no output for {limit:g} s after the caller spoke",
-                                       fatal=False))
-            self.begin_rebase(_NO_REPLY, at_once=True)
+            if limit is None or self._last_try:          # this model is trusted to know when there is nothing to say
+                self._nothing_owed()
+            elif not self._nudged and self._behaviour.unprompted_via.value != "none":
+                self._send_nudge("", now)
+            else:
+                self._nothing_owed()
+                self._runtime.emit(Problem(code="no_reply", message=f"no output for {limit:g} s after the caller spoke",
+                                           fatal=False))
+                self.begin_rebase(_NO_REPLY, at_once=True)
+
+    def _send_nudge(self, more: str, now: float) -> None:
+        self._ask, self._nudged, self._owed_since = False, True, now
+        self._nudge = self._runtime.issue(IdleLine(wrappers.nudge(self._runtime.tag) + more, key="nudge", source="runtime"))
+
+    def _line_waits(self) -> bool:
+        """Something is about to be said to the caller anyway."""
+        return any(item.kind in _SPOKEN for item in self._parts.delivery.pending)
 
     # ---- the setup ----
     def _setup(self, desired: DesiredState, token: str | None, *, first: bool, dropped: bool,

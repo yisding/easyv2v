@@ -254,32 +254,7 @@ class Approvals:
     def _read(self, asked: _Asked, text: str) -> Literal["yes", "no", "text", "unclear"]:
         if asked.question.kind == "open":
             return "text"
-        verdict = words.reply_to(asked.text, text, self._language, self._policy.stop_phrases)
-        return "unclear" if verdict == "yes" and self._says_more(asked, text) else verdict
-
-    def _says_more(self, asked: _Asked, text: str) -> bool:
-        """Does a yes ask something, or name what the question did not? "Yes, Thursday" is no yes to "Shall I book Friday?"."""
-        rest = words.normalise(words.number_words_to_digits(text, self._language)).split()
-        while rest and self._agrees(rest[:1]):
-            rest = rest[1:]
-        if words.trailing_question(" ".join(rest), self._language) is not None:
-            return True
-        asked_about = words.number_words_to_digits(" ".join((asked.text, *asked.values)), self._language)
-        known = {word.removesuffix("'s") for word in words.normalise(asked_about).split()}
-        return any(word.removesuffix("'s") not in known and words.has_content_word(word, self._language)
-                   and not self._agrees([word]) and not self._part_of_a_yes(word, rest)
-                   for word in words.key_words(text, self._language))
-
-    def _agrees(self, some: Sequence[str]) -> bool:
-        return words.yes_no(" ".join(some), self._language) == "yes"
-
-    def _part_of_a_yes(self, word: str, said: list[str]) -> bool:
-        """Is it in a short phrase that is a yes only with it ("of course", "that works")?"""
-        for start in range(len(said)):
-            for phrase in (said[start:start + 2], said[start:start + 3]):
-                if word in phrase and self._agrees(phrase) and not self._agrees([other for other in phrase if other != word]):
-                    return True
-        return False
+        return words.reply_to(" ".join((asked.text, *asked.values)), text, self._language, self._policy.stop_phrases)
 
     def _close(self, asked: _Asked, reply: Reply) -> None:
         if asked in self._queue:

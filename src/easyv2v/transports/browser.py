@@ -24,9 +24,10 @@ from easyv2v.transports.protocol import CallerAudio, KeyPressed, Played, Playhea
 
 if TYPE_CHECKING:
     from easyv2v.audio.formats import AudioFormat
-    from easyv2v.transports.protocol import Precision, TransportEvent
+    from easyv2v.transports.protocol import Precision, TransportClosed, TransportEvent
 
 CONFIG_TIMEOUT_S = 10.0
+_EARLY_S = 1.0                                             # what the caller said this long before open() still counts
 _FLUSH_S = 1.0                                             # for frames still queued when we close
 _STALL_S = 0.6                                             # no report for this long: the player has stopped
 _FIRST_DELAY_S = 0.04                                      # one way, until a report has told more
@@ -121,13 +122,14 @@ class SocketTransport(ABC):
     """The part of Transport that does not depend on the message format. Two tasks: one reads, one writes."""
     def __init__(self, socket: Socket, info: TransportInfo) -> None:
         self._socket, self._info = socket, info
-        self._output = info.output_formats[0]
+        self._input, self._output = info.input_formats[0], info.output_formats[0]
         self._playout = RemotePlayout(self._output.rate, info.precision)
         self._events = EventQueue()
         self._out: deque[tuple[str | bytes, bool]] = deque()       # (message, whether a clear drops it)
         self._wake, self._sent = asyncio.Event(), asyncio.Event()
         self._sent.set()
-        self._tasks: list[asyncio.Task[None]] = []
+        self._reader: asyncio.Task[None] | None = None
+        self._writer: asyncio.Task[None] | None = None
         self._closing = False
 
     # ---- the message format ----
@@ -155,9 +157,19 @@ class SocketTransport(ABC):
         check_formats(self._info, input_format, output_format)
         self._input, self._output = input_format, output_format
         self._playout = RemotePlayout(output_format.rate, self._info.precision)
+        self._events.forget_audio(loop_now() - _EARLY_S)
         self._opening()
-        self._tasks = [asyncio.create_task(self._read(), name=f"{self._info.name}:read"),
-                       asyncio.create_task(self._write(), name=f"{self._info.name}:write")]
+        self._start_reading()
+        self._writer = asyncio.create_task(self._write(), name=f"{self._info.name}:write")
+
+    async def gone(self) -> TransportClosed:
+        """From here on the socket is read, also before open(): only a reader learns that the caller has left."""
+        self._start_reading()
+        return await self._events.gone()
+
+    def _start_reading(self) -> None:
+        if self._reader is None:
+            self._reader = asyncio.create_task(self._read(), name=f"{self._info.name}:read")
 
     def events(self) -> AsyncIterator[TransportEvent]:
         return self._events.read()
@@ -191,15 +203,16 @@ class SocketTransport(ABC):
         self._closing = True
         try:
             async with asyncio.timeout(_FLUSH_S):
-                if self._tasks and not self._tasks[1].done():
+                if self._writer is not None and not self._writer.done():
                     await self._sent.wait()
         except TimeoutError:
             pass
         finally:
             self._events.close("closed")
-            for task in self._tasks:
+            tasks = [task for task in (self._reader, self._writer) if task is not None]
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
             await self._socket.close(1000, "the call is over")
 
     # ---- the socket ----

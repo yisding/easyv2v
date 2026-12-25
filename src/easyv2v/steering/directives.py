@@ -46,6 +46,12 @@ def _loose(text: str, language: str = "en") -> str:
     return re.sub(r"['\u2019]s(?= )", "", _canonical(text, language))
 
 
+def _same_amount(value: str, said: str) -> bool:
+    """Is it a number that was said with other decimals? 49.9 is "49.90"."""
+    return re.fullmatch(r" \d+(\.\d+)? ", value) is not None and any(
+        re.fullmatch(r"\d+\.\d+", word) and float(word) == float(value) for word in said.split())
+
+
 def mentions(*phrases: str, window: Window = Window()) -> Expect:
     """Any of the phrases, after text normalisation."""
     def match(heard: str) -> bool:
@@ -64,6 +70,8 @@ def matches(pattern: str, *, window: Window = Window()) -> Expect:
 def conveys(text: str, *, language: str = "en", window: Window = Window()) -> Expect:
     """Every number and name of `text`, and at least half of its other key words, in one utterance. The default for Tell."""
     def match(heard: str) -> bool:
+        if _text.clashes(text, heard, language):
+            return False
         said = _loose(heard, language)
         keys = {_loose(word, language) for word in _text.key_words(text, language)}
         if not keys:
@@ -80,9 +88,11 @@ def carries(values: Sequence[str], *, language: str = "en", window: Window = Win
     """Every value, in one utterance. A value without a word (an empty argument) is skipped; with no value left,
     any utterance of a few words counts, as for conveys()."""
     def match(heard: str) -> bool:
+        if _text.clashes(" ".join(values), heard, language):
+            return False
         said = _loose(heard, language)
         wanted = [found for found in (_loose(value, language) for value in values) if found.strip()]
-        return all(found in said for found in wanted) if wanted else len(said.split()) >= _FEW_WORDS
+        return all(found in said or _same_amount(found, said) for found in wanted) if wanted else len(said.split()) >= _FEW_WORDS
 
     return Expect(f"carries {', '.join(values)}", match, window=window)
 

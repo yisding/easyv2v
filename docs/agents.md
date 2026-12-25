@@ -77,7 +77,7 @@ Rules go by tool name, so they also cover tools that live inside a framework.
 
 | Write | What happens |
 |---|---|
-| `ToolRule(confirm="Shall I book {day}?")` | the caller is asked, with the real arguments. The tool runs only after a clear yes that began after the question was heard |
+| `ToolRule(confirm="Shall I book {day}?")` | the caller is asked, with the real arguments. The tool runs only after a clear yes that began after the question was heard. A yes that adds something ("yes, but Thursday") is asked again |
 | `ToolRule(gate=fn)` | your code returns `Allow()`, `Deny("...")` or `AskCaller("...")`. An error or a timeout (20 s) denies |
 | `ToolRule(effect="irreversible")` and nothing else | the caller is asked a question made from the arguments |
 | `read_only=["lookup"]` | short for `ToolRule(effect="read")` |
@@ -109,8 +109,9 @@ RULES = {"issue_refund": ToolRule(effect="irreversible", gate=refund_gate, statu
 ## Memory
 
 - By default each call is a conversation of its own. `conversation_id=lambda info: info.caller_id` gives a phone number its own.
-- What outlives the process depends on your framework: a LangGraph checkpointer, `OpenAIAgents(agent, session_factory=...)`,
-  `PydanticAI(agent, history=...)`.
+  A withheld number has no caller id (`None`), and such a call is again a conversation of its own.
+- What outlives the process depends on your framework: a LangGraph checkpointer (an async one, for example
+  `AsyncSqliteSaver`), `OpenAIAgents(agent, session_factory=...)`, `PydanticAI(agent, history=...)`.
 - A run that is cancelled leaves nothing in the framework's memory. An answer that the caller never heard is named as such in the
   next request.
 - `stateless(agent)` uses no memory of the framework, and sends the recent turns with every request.
@@ -122,6 +123,9 @@ RULES = {"issue_refund": ToolRule(effect="irreversible", gate=refund_gate, statu
 - LangChain provider tools given as plain dicts, tools bound to the model, and tools of nested agents are **not** named.
 - Without `EasyV2VGate()`, a LangGraph or LangChain agent cannot wait. `confirm=` is an error at startup (E108). A gate that waits,
   or a write while the caller is talking, ends the run.
+- LangGraph handoffs: a tool that returns `Command(goto=...)` moves the graph once per request. If the agents may hand over to each
+  other and back, give each handoff tool `ToolRule(repeatable=True)`. Otherwise the same call a second time is refused, and the
+  agent is told that nothing was handed over.
 - A sync tool that was cancelled or timed out keeps running in its thread. Its result is dropped.
 
 [examples/](../examples/) has a file for each framework, and type-checked recipes for the Claude Agent SDK, LlamaIndex and a

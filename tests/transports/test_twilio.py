@@ -167,3 +167,27 @@ def _hmac(auth_token: str, url: str) -> str:
     key = auth_token.encode().ljust(64, b"\0")
     inner = hashlib.sha1(bytes(byte ^ 0x36 for byte in key) + url.encode()).digest()
     return base64.b64encode(hashlib.sha1(bytes(byte ^ 0x5C for byte in key) + inner).digest()).decode()
+
+
+@pytest.mark.virtual_time
+async def test_the_line_is_watched_before_it_is_opened() -> None:
+    phone = FakePhone(trip_s=0.0)
+    transport = TwilioTransport(phone, "MZ1")
+    gone = asyncio.create_task(transport.gone())
+    for sound in (b"\x01", b"\x02"):
+        phone.answer({"event": "media", "streamSid": "MZ1", "media": {"payload": base64.b64encode(sound * 160).decode()}})
+        await asyncio.sleep(0.75)
+    await transport.open(MULAW8, MULAW8)
+    phone.answer({"event": "stop", "streamSid": "MZ1"})
+    assert await gone == TransportClosed("caller_left")
+    old, *rest = [event async for event in transport.events()]             # what came long before nobody needs any more
+    assert isinstance(old, CallerAudio) and old.pcm == b"\x02" * 160 and rest == [TransportClosed("caller_left")]
+    await transport.close()
+
+
+@pytest.mark.parametrize("given,caller", [("+15551234567", "+15551234567"), ("+266696687", None), ("Anonymous", None), ("", None),
+                                          ("anonymous@anonymous.invalid", None), ("RESTRICTED", None), (None, None)])
+async def test_a_withheld_number_is_no_caller_id(given: str | None, caller: str | None) -> None:
+    tokens = twilio.StreamTokens()
+    issued = tokens.redeem(tokens.issue("CA1", given), "CA1")
+    assert issued is not None and issued.caller_id == caller

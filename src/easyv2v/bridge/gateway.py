@@ -685,7 +685,12 @@ def _leaves(value: Any) -> Iterator[str]:
         for item in value:
             yield from _leaves(item)
     elif value is not None and str(value).strip():
-        yield str(value)
+        yield _shown(value)
+
+
+def _shown(value: Any) -> str:
+    """As it is asked aloud: 50.0 is "50"."""
+    return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
 
 
 def _say(value: Any) -> str:
@@ -706,7 +711,7 @@ def _fill(template: str, arguments: Mapping[str, Any]) -> tuple[str, tuple[str, 
         if name is not None:
             value = formatter.convert_field(formatter.get_field(name, (), arguments)[0], conversion)
             plain = not spec and (value is None or isinstance(value, Mapping | list | tuple))
-            shown = _say(value) if plain else format(value, spec or "")
+            shown = _say(value) if plain else format(value, spec) if spec else _shown(value)
             line += shown
             values += [shown] if spec else _leaves(value)
     return line, tuple(values)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import pytest
 
@@ -200,6 +200,45 @@ async def test_a_tool_that_fails_is_recorded_as_failed() -> None:
     assert (await answer_of(make_agent(model, [tool]), ctx)).text == "Sorry."
     assert [ok for ok, _ in ctx.tools.outcomes.values()] == [False]
     assert "the desk is closed" in model.seen()
+
+
+@pytest.mark.parametrize("gate", [True, False])
+async def test_a_failure_inside_a_command_is_recorded_as_failed(gate: bool) -> None:
+    inject: Any = lc_tools.InjectedToolCallId
+    old = core.ToolMessage("an older failure", tool_call_id="before", status="error")
+
+    async def pay(ok: bool, tool_call_id: Any) -> Any:
+        """Pay."""
+        own = core.ToolMessage("paid" if ok else "payment refused", tool_call_id=tool_call_id, status="success" if ok else "error")
+        return lg_types.Command(update={"messages": [old, own]})
+    pay.__annotations__["tool_call_id"] = Annotated[str, inject]
+    tool, model = lc_tools.tool(pay), scripted(Call("pay", ok=False), Call("pay", ok=True), "Done.")
+    ctx, ledger, _ = over_the_real_gateway()
+    graph = make_agent(model, [tool]) if gate else make_graph(model, [tool], saver=memory.InMemorySaver())
+    assert (await answer_of(graph, ctx)).text == "Done."
+    assert recorded(ledger) == [("pay", "failed"), ("pay", "ok")]
+    assert "payment refused" in str(ledger.get("t1").actions[0].result)
+
+
+@pytest.mark.parametrize("repeatable", [True, False])
+async def test_a_repeated_handoff_hands_over_or_says_that_it_did_not(repeatable: bool) -> None:
+    def handoff(target: str) -> Any:
+        async def go(tool_call_id: Any) -> Any:
+            """Hand over."""
+            done = core.ToolMessage(f"transferred to {target}", tool_call_id=tool_call_id)
+            return lg_types.Command(goto=target, graph=lg_types.Command.PARENT, update={"messages": [done]})
+        go.__annotations__["tool_call_id"] = Annotated[str, lc_tools.InjectedToolCallId]
+        return lc_tools.tool(f"to_{target}")(go)
+    desk, billing = scripted(Call("to_billing"), Call("to_billing"), "No transfer."), scripted(Call("to_desk"), "Refunded.")
+    graph = lg.StateGraph(lg.MessagesState)
+    for name, model, target in (("desk", desk, "billing"), ("billing", billing, "desk")):
+        graph.add_node(name, langchain.create_agent(model, tools=[handoff(target)], middleware=[EasyV2VGate()], name=name),
+                       destinations=(target,))
+    graph.add_edge(lg.START, "desk")
+    ctx, *_ = over_the_real_gateway(rules={"to_billing": ToolRule(repeatable=repeatable)})
+    answer = await answer_of(graph.compile(checkpointer=memory.InMemorySaver()), ctx)
+    assert answer.text == ("Refunded." if repeatable else "No transfer.")
+    assert repeatable or "nothing was handed over" in desk.seen()[-1]
 
 
 async def test_a_run_timeout_is_told_to_the_model() -> None:
@@ -592,6 +631,60 @@ async def test_langgraph_cancel_forks_from_pre_run_checkpoint() -> None:
     kept = (await graph.aget_state(config)).values["messages"]
     await run(thread, make_brain_task("request-five", first=False), ctx)
     assert (await graph.aget_state(config)).values["messages"] == kept
+
+
+class Picky(FakeChat):
+    """Refuses a tool call without a result, as every provider does."""
+    async def _agenerate(self, messages: list[Any], *args: Any, **kwargs: Any) -> Any:
+        asked = {call["id"] for message in messages for call in getattr(message, "tool_calls", None) or ()}
+        assert asked <= {getattr(message, "tool_call_id", None) for message in messages}, "400: a tool call without a result"
+        return self._generate(messages, *args, **kwargs)
+
+
+@pytest.mark.parametrize("runs_before", [0, 1])
+async def test_a_cancel_rolls_back_a_subgraph_with_its_own_memory(runs_before: int) -> None:
+    desk, saver = Desk(), memory.InMemorySaver()
+    calls = [core.AIMessage("", tool_calls=[{"name": "book", "args": {"day": "Friday"}, "id": f"call{index}"}]) for index in range(2)]
+    model = Picky(messages=iter([core.AIMessage(f"Noted {index}.") for index in range(runs_before)]
+                                + [*calls, core.AIMessage("Thursday."), core.AIMessage("Bye.")]), requests=[])
+    inner = langchain.create_agent(model, tools=[lc_tool(desk.tools[0])], name="desk", middleware=[EasyV2VGate()], checkpointer=True)
+    use_desk = [runs_before == 1]                          # else the subgraph is first used in the run that is cancelled
+    graph = lg.StateGraph(lg.MessagesState)
+    graph.add_node("desk", inner)
+    graph.add_node("hello", lambda state: {"messages": [core.AIMessage("Hello.")]})
+    graph.add_conditional_edges(lg.START, lambda state: "desk" if use_desk[0] else "hello", ["desk", "hello"])
+    thread, ctx = await LangGraph(graph.compile(checkpointer=saver)).open("c1"), context(desk)
+    await run(thread, make_brain_task("request-one"), ctx)
+    use_desk[0] = True
+    for name in ("request-two", "request-three"):          # two in a row
+        desk.hold, desk.entered = asyncio.Event(), asyncio.Event()
+        running = asyncio.ensure_future(run(thread, make_brain_task(name, first=False), ctx))
+        await desk.entered.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        desk.hold.set()
+        await ctx.tools.drain()
+    for name, answer in (("request-four", "Thursday."), ("request-five", "Bye.")):
+        assert (await run(thread, make_brain_task(name, first=False), ctx)).text == answer
+    seen = [any(f"request-{number}" in text for text in model.seen()) for number in ("one", "two", "three", "four", "five")]
+    assert seen == [True, False, False, True, True]
+    assert sum(text.startswith("Noted") for text in model.seen()) == runs_before
+
+
+class SyncOnly(memory.InMemorySaver):  # type: ignore[misc,name-defined]
+    """As langgraph's SqliteSaver."""
+    async def aget_tuple(self, config: Any) -> Any:
+        raise NotImplementedError("The saver does not support async methods.")
+
+
+def test_a_saver_without_async_methods_is_refused_at_startup() -> None:
+    base = pytest.importorskip("langgraph.checkpoint.base")
+    inherits = type("PostgresSaver", (memory.InMemorySaver,), {"aget_tuple": base.BaseCheckpointSaver.aget_tuple})
+    for saver in (SyncOnly(), inherits()):
+        with pytest.raises(EasyV2VError) as raised:
+            LangGraph(make_agent(scripted(), [], saver=saver))
+        assert code_of(raised) == "E104" and "async" in str(raised.value)
 
 
 async def test_langgraph_no_checkpointer_window_mode_and_w105() -> None:

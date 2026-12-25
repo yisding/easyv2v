@@ -55,6 +55,15 @@ class _Issued:
     expires_at: float; call_id: str; caller_id: str | None
 
 
+# What Twilio puts in the place of a number that was withheld or is unknown: these words, or their keys on a telephone
+_NO_NUMBER = frozenset("anonymous restricted blocked unknown unavailable private 266696687 7378742833 2562533 8656696 86282452253".split())
+
+
+def caller_number(given: str | None) -> str | None:
+    """None for a withheld number. Otherwise all who withhold theirs would look like one caller."""
+    return given if given and given.lstrip("+").partition("@")[0].strip().lower() not in _NO_NUMBER else None
+
+
 class StreamTokens:
     """One token per TwiML answer, good for one stream of that call within a minute."""
     def __init__(self) -> None:
@@ -64,7 +73,7 @@ class StreamTokens:
         now = loop_now()
         self._live = {token: issued for token, issued in self._live.items() if issued.expires_at > now}
         token = secrets.token_urlsafe(24)
-        self._live[token] = _Issued(now + TOKEN_TTL_S, call_id, caller_id)
+        self._live[token] = _Issued(now + TOKEN_TTL_S, call_id, caller_number(caller_id))
         return token
 
     def redeem(self, token: str, call_id: str) -> _Issued | None:

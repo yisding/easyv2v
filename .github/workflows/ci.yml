@@ -40,6 +40,14 @@ jobs:
         env:
           UV_PYTHON: ${{ steps.python.outputs.python-path }}
 
+  websockets-floor:
+    name: websockets 14.0, the lowest version allowed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --locked --isolated --with websockets==14.0 pytest tests/leaf/test_socket.py tests/transports tests/models
+
   frameworks:
     name: ${{ matrix.extra }} (${{ matrix.version }})
     runs-on: ubuntu-latest

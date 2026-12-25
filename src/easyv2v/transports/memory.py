@@ -31,15 +31,35 @@ class EventQueue:
     """The events of one transport, for its one reader. Iteration ends after TransportClosed."""
     def __init__(self) -> None:
         self._queue: asyncio.Queue[TransportEvent] = asyncio.Queue()
-        self.closed = False
+        self._last: TransportClosed | None = None
+        self._ended = asyncio.Event()
+
+    @property
+    def closed(self) -> bool:
+        return self._last is not None
 
     def put(self, event: TransportEvent) -> None:
         if not self.closed:
             self._queue.put_nowait(event)
-            self.closed = isinstance(event, TransportClosed)
+            if isinstance(event, TransportClosed):
+                self._last = event
+                self._ended.set()
 
     def close(self, reason: Literal["caller_left", "error", "closed"]) -> None:
         self.put(TransportClosed(reason))
+
+    async def gone(self) -> TransportClosed:
+        """Returns when TransportClosed has come, whether or not anybody reads."""
+        await self._ended.wait()
+        assert self._last is not None
+        return self._last
+
+    def forget_audio(self, before: float) -> None:
+        """Drop the audio that came before this time, and nothing else."""
+        waiting = [self._queue.get_nowait() for _ in range(self._queue.qsize())]
+        for event in waiting:
+            if not isinstance(event, CallerAudio) or event.at >= before:
+                self._queue.put_nowait(event)
 
     async def read(self) -> AsyncIterator[TransportEvent]:
         while not (self.closed and self._queue.empty()):
@@ -143,6 +163,9 @@ class MemoryTransport:
         check_formats(self._info, input_format, output_format)
         self.input_format, self.output_format = input_format, output_format
         self.opened.set()
+
+    async def gone(self) -> TransportClosed:
+        return await self._events.gone()
 
     def events(self) -> AsyncIterator[TransportEvent]:
         return self._events.read()

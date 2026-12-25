@@ -721,6 +721,10 @@ class Core:
         """The link that was sending is gone, so nobody else will end its open generation. What arrived still plays."""
         player = self.parts.player
         utterance = self.utterances.get(player.segment)
+        if player.speaking:
+            player._break_off()
+            if utterance is not None:
+                utterance.interrupted = True
         if player.producing and utterance is not None and utterance.generation is not None:
             self._generation_ended(p.GenerationEnded(utterance.generation, "complete"), now)
 
@@ -1398,7 +1402,7 @@ class Core:
             if not produced:
                 continue
             if utterance.said is None and (utterance.segment < newest or quiet):
-                self._finish_utterance(utterance, now, interrupted=False)
+                self._finish_utterance(utterance, now, interrupted=utterance.interrupted)
             elif utterance.text_at is not None and now - utterance.text_at >= _HEARD_QUIET_S - 1e-9:
                 self._finish_utterance(utterance, now, interrupted=utterance.interrupted)
 

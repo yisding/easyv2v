@@ -11,6 +11,7 @@ import secrets
 import string
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
@@ -87,6 +88,8 @@ E_ = TypeVar("E_")
 
 _HANGUP_S = 2.0                                    # the transport's hang-up action may take this long
 _HANDLER_QUEUE = 256
+# for the end of a call: blocked synchronous agents, tools and checks may hold every thread of the loop's own pool
+_LAST_THINGS = ThreadPoolExecutor(4, thread_name_prefix="easyv2v-end")
 _DELTAS = (AssistantText, CallerPartial)           # a later event repeats what these said: the first to go from a full queue
 _ENDED = frozenset({TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.STOPPED, TaskStatus.NOISE})
 
@@ -178,7 +181,7 @@ class Session:
         self._streams: list[_Stream] = []
         self._workers: set[asyncio.Task[None]] = set()
         self._closed = asyncio.Event()
-        self._final: asyncio.Task[SessionReport] | None = None
+        self._final: asyncio.Future[SessionReport] | None = None
         self._hooks: list[Callable[[Session], object]] = []          # VoiceApp.on_session appends its handlers before start()
         loader = None if isinstance(briefing, str) else briefing
         if idle == "auto":
@@ -308,7 +311,8 @@ class Session:
     async def _final_report(self) -> SessionReport:
         """Built once, and in a thread: after a long call it takes long enough to be heard in the other calls of this loop."""
         if self._final is None:
-            self._final = asyncio.create_task(asyncio.to_thread(report_from, tuple(self._journal.records())))
+            self._final = asyncio.get_running_loop().run_in_executor(
+                _LAST_THINGS, report_from, tuple(self._journal.records()))
         return await asyncio.shield(self._final)
 
     def _open_journal(self) -> None:
@@ -383,7 +387,7 @@ class Session:
                 for task in slow:
                     task.cancel()
             self._core.flush()
-            await asyncio.to_thread(self._journal.close)
+            await asyncio.get_running_loop().run_in_executor(_LAST_THINGS, self._journal.close)
         finally:
             self._closed.set()
 
@@ -614,17 +618,23 @@ def _unchecked(brain: Brain | None, specs: Mapping[str, ToolSpec], rules: Mappin
     return set() if brain is None or brain.info.tool_list is not None else {*rules, *_named(stages)} - set(specs)
 
 
+_ELSEWHERE = frozenset({"$ref", "allOf", "anyOf", "oneOf", "patternProperties"})       # more parameters may be named there
+
+
 def _check_questions(specs: Mapping[str, ToolSpec], rules: Mapping[str, ToolRule]) -> None:
     """A confirm= template may use the parameters of its tool. Only a tool whose parameters are known can be checked."""
     for name, rule in rules.items():
-        if name not in specs or not isinstance(rule.confirm, str) or specs[name].parameters.get("additionalProperties"):
+        if name not in specs or not isinstance(rule.confirm, str):
             continue
-        takes = specs[name].parameters.get("properties", {})
         try:
             fields = [re.split(r"[.\[]", part[1])[0] for part in string.Formatter().parse(rule.confirm) if part[1] is not None]
         except ValueError as failure:
             raise error("E107", name=name, message=f"confirm= of {name} is no template: {failure}",
                         fix="write {day} for the argument day, and {{ for a brace") from failure
+        schema = specs[name].parameters
+        if "properties" not in schema or schema.get("additionalProperties") or _ELSEWHERE & schema.keys():
+            continue
+        takes = schema["properties"]
         for field in fields:
             if field not in takes:
                 near = words.did_you_mean(field, takes)

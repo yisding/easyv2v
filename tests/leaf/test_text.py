@@ -344,3 +344,91 @@ def test_a_language_is_one_table_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     assert text.farewell("\u00a1Adi\u00f3s!", "es") and not text.farewell("hola", "es")
     assert not text.has_content_word("hola, gracias", "es") and text.has_content_word("hola, mi pedido", "es")
     assert text.yes_no("yes", "es") == "unclear" and text.stop_phrase("stop", "es") == "none"      # and no English leaks in
+
+
+def test_a_number_is_the_same_however_it_is_said() -> None:
+    for told, said, wrong in (
+            ("Your room is 204.", "Your room is two oh four.", "Your room is two oh five."),
+            ("Room 1204 is ready.", "Room twelve oh four is ready.", "Room twelve four is ready."),
+            ("Zip is 90210.", "Zip is nine oh two one oh.", "Zip is nine oh two one."),
+            ("Your bus is at 14:05.", "Your bus is at two oh five.", "Your bus is at two fifty."),
+            ("Your bus leaves 14:05.", "Your bus leaves 2 oh 5 p.m.", "Your bus leaves 2 oh 6 p.m."),
+            ("Your rate is 4.25%.", "Your rate is four point two five percent.", "Your rate is four point two six percent."),
+            ("The fee is 0.075.", "The fee is zero point oh seven five.", "The fee is zero point seven five."),
+            ("It is on March 31, 2026.", "It is on March thirty-first, twenty twenty-six.", "It is on March thirty-first, twenty twenty-seven."),
+            ("It is on March 5 at 10 AM.", "It is on March fifth ten AM.", "It is on March sixth ten AM."),
+            ("Since 1985.", "Since nineteen eighty-five.", "Since nineteen fifty-eight."),
+            ("Flight BA117 is late.", "Flight BA 117 is late.", "Flight BA 171 is late."),
+            ("It is 5km away.", "It is five kilometers away.", "It is nine kilometers away."),
+            ("Rooms cost 100 to 200 dollars.", "Rooms cost between one hundred and two hundred dollars.", "Rooms cost 102 dollars."),
+            ("It costs $250.", "It costs two hundred and fifty.", "It costs two hundred and fifteen."),
+            ("It costs $45.05.", "It costs forty-five dollars and five cents.", "It costs forty-five dollars and fifty cents."),
+            ("It costs $49.9.", "It costs forty-nine dollars and ninety cents.", "It costs forty-nine dollars and nine cents."),
+            ("It is $1.5 million.", "It is one point five million dollars.", "It is one million dollars."),
+            ("The train leaves at 13:00.", "The train leaves at one.", "The train leaves at eleven."),
+            ("The train leaves at one thirty.", "The train leaves at 1:30.", "The train leaves at two thirty."),
+            ("Take pill one twice.", "Take pill 1 twice.", "Take pill two twice."),
+            ("Be there at one.", "Be there at 1 PM.", "Be there at two."),
+            ("Your table is at 9:30.", "Your table is at nine thirty.", "Your table is at nine, for thirty people.")):
+        assert d.conveys(told).match(said), (told, said)
+        assert not d.conveys(told).match(wrong), (told, wrong)
+    for said, digits in (("two thirty minute slots", "2 30 minute slots"), ("nine, ten and eleven", "9, 10 and 11"),
+                         ("Oh, four people", "Oh, 4 people"), ("ten twenty thirty", "10 20 30")):
+        assert text.number_words_to_digits(said) == digits, said
+    assert text.number_words_to_digits("one hundred and twenty thousand") == "120000"
+    for told in ("You have one booking.", "I found one slot on Friday.", "There's one left on Friday."):
+        assert "1" not in text.key_values(told) and "1" in text.key_words(told), told
+
+
+def test_what_contradicts_a_line() -> None:
+    for told, heard, clash in (
+            ("at 3 PM", "at three AM", True), ("at 15:00", "at three in the morning", True), ("at 3 PM", "at three", False),
+            ("at 15:30", "at three thirty in the afternoon", False), ("at 9:30 AM", "at 9:30 pm", True), ("at 12 PM", "at 12 AM", True),
+            ("at 3 PM", "at three in the afternoon", False), ("at 4 PM", "at four in the evening", False), ("from 9 AM to 3 PM", "from nine AM until three PM", False),
+            ("at 3", "at 3 AM", False), ("You have one booking.", "You have two bookings.", True),
+            ("You have one booking.", "You have a booking.", False), ("You have one booking at 3.", "One booking, at three.", False),
+            ("Le train part \u00e0 13:00", "Le train part \u00e0 1 AM", False)):
+        assert text.clashes(told, heard, UNKNOWN if "train" in told else "en") is clash, (told, heard)
+
+
+FRIDAY, DANA = "Shall I book Friday at 3 PM?", "Shall I book a haircut with Dana on Thursday at 15:30?"
+CANCEL, MOVE = "Shall I cancel order 7?", "Shall I move your appointment to Tuesday morning at 9:30?"
+
+
+@pytest.mark.parametrize("question, replies", [
+    (FRIDAY, ["Yes.", "Yes, please schedule it.", "Yes, three o'clock.", "Yes, 3 p.m.", "Friday works for me.", "Yes, Friday works.",
+              "Yes, book the appointment.", "Yes, by all means.", "Yes, please proceed.", "Yes, that suits me.", "That sounds great.",
+              "Yes, excellent.", "Yes, Friday afternoon at three.", "Go ahead and book it.", "Sure, Friday at three.", "I agree.",
+              "Yes, I would like that.", "Yes, make the booking.", "Of course, go ahead."]),
+    ("Shall I book Friday at 15:00?", ["Yes, 3 PM.", "Yes, at three in the afternoon.", "Yes, 15:00."]),
+    (DANA, ["Yes, three thirty.", "Yes, Thursday at 3:30.", "Yes, 3:30 PM.", "Yes, with Dana please."]),
+    (MOVE, ["Yes, nine thirty in the morning.", "Yes, 9:30 a.m.", "Yes, change it.", "Yes, reschedule it."]),
+    (CANCEL, ["Yes, cancel it.", "Yes, delete it.", "Yes, I want it cancelled.", "Yes, order number seven."]),
+    ("Shall I go ahead with cancelling the order: order 7?", ["Yes, cancel it.", "yes cancel"]),
+    ("Shall I go ahead with the cancellation of order 7?", ["Yes, cancel it."]), ("Shall I delete order 7?", ["Yes, cancel it."]),
+    ("Shall I stop the subscription?", ["Yes, cancel it.", "Yes, stop it.", "Yes, end it."]),
+    ("Shall I book a table for 4 people on Friday at 7 PM?", ["Yes, for four at seven.", "Yes, 4 people.", "Yes, 7 PM."]),
+    ("Shall I change your flight to March 5th?", ["Yes, the fifth.", "Yes, March 5."]),
+])
+def test_a_yes_in_the_callers_own_words(question: str, replies: list[str]) -> None:
+    for reply in replies:
+        assert text.reply_to(question, reply) == "yes", reply
+        assert text.reply_to(question, reply.rstrip(".").lower().replace(",", "")) == "yes", reply      # as some transcripts write
+
+
+@pytest.mark.parametrize("question, replies", [
+    (FRIDAY, ["Yes, let me ask my wife.", "Yes, I'll call you back.", "Yes, just a moment.", "Yes, too late.", "Yes, skip it.",
+              "Yes, Friday at noon.", "Yes, the week after.", "Yes, 3 AM.", "yes with tom", "Yes, the third.", "Yes, for three.",
+              "Yes, Friday morning.", "Yes, Friday evening.", "Yes, before three.", "Yes, any Friday.", "Yes, leave it.", "Yes, hello.",
+              "Yes, it's me.", "Yes, Friday at three thirty.", "yes can you repeat that", "Yes, Friday and Saturday.", "Friday"]),
+    ("Shall I book Thursday at 15:30?", ["Yes, Thursday at three.", "Yes, at 15:00.", "Yes, 3:30 AM."]),
+    (MOVE, ["Yes, at nine.", "Yes, 9:30 PM.", "Yes, Tuesday afternoon.", "Yes, change it to 10."]),
+    (CANCEL, ["Yes, keep it.", "Yes, keep the order.", "Yes, cancel all of them.", "Yes, cancel the call.", "Cancel it.",
+              "Yes, order 70.", "Yes, half the order."]),
+    ("Shall I book a table for 4 people on Friday at 7 PM?", ["Yes, for 7.", "Yes, at four.", "Yes, 7 people.", "Yes, 4 PM."]),
+    ("Shall I transfer $250 to Dana?", ["Yes, 250 euros.", "Yes, $25.", "Yes, 250 each.", "Yes, to her."]),
+])
+def test_a_yes_that_says_anything_else_is_unclear(question: str, replies: list[str]) -> None:
+    for reply in replies:
+        assert text.reply_to(question, reply) == "unclear", reply
+        assert text.reply_to(question, reply.rstrip(".").lower().replace(",", "")) == "unclear", reply

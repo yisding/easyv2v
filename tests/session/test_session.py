@@ -44,7 +44,7 @@ from easyv2v.session.session import Session
 from easyv2v.steering.directives import Directive, Guide, Note, Retraction, Say, Tell, mentions
 from easyv2v.steering.receipts import Receipt, ReceiptState
 from easyv2v.steering.stages import Exit, Stage
-from easyv2v.tools import Allow, Deny, ToolRule, tool
+from easyv2v.tools import Allow, Deny, ToolRule, ToolSpec, tool
 from easyv2v.transports.memory import MemoryTransport
 from easyv2v.types import TaskStatus
 from easyv2v.view import ConversationView
@@ -716,6 +716,28 @@ async def test_a_question_template_must_use_the_tools_parameters() -> None:
         build(template)
 
 
+async def test_a_question_template_is_not_judged_by_a_schema_that_does_not_list_the_parameters() -> None:
+    async def chat(messages: Any, tools: Any) -> Any:
+        raise NotImplementedError
+
+    async def pay(**arguments: Any) -> str:
+        return "paid"
+    amount = {"type": "object", "properties": {"amount": {"type": "number"}}}
+
+    def build(schema: dict[str, Any], template: str = "Shall I pay {amount}?") -> None:
+        pays = ToolSpec("pay", "Pay a bill.", schema, pay, ToolRule(effect="write", confirm=template))
+        make_call(agent=tool_loop(chat, tools=[pays]))
+    for schema in ({"type": "object"}, {"$ref": "#/$defs/Pay", "$defs": {"Pay": amount}}, {"allOf": [amount]},
+                   {"type": "object", "properties": {}, "additionalProperties": True},
+                   {"type": "object", "properties": {"note": {"type": "string"}}, "anyOf": [amount]}):
+        build(schema)
+        with pytest.raises(EasyV2VError, match="is no template"):
+            build(schema, "Shall I pay {amount?")
+    for schema in ({"type": "object", "properties": {}}, {"type": "object", "properties": {"note": {"type": "string"}}}):
+        with pytest.raises(EasyV2VError, match="uses {amount}"):
+            build(schema)
+
+
 async def test_stages_and_read_only_of_a_wrong_kind() -> None:
     known = (("find_slot", "find"), ("book_slot", "book"))
     rules = make_call(agent=Agent(known=known), read_only=[find_slot, "book_slot"]).session._rules
@@ -736,12 +758,13 @@ async def test_a_briefing_loader_need_not_be_async() -> None:
 # ---- the report ------------------------------------------------------------------------------------------------
 async def test_the_final_report_is_built_once_and_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     built: list[str] = []
-    to_thread = asyncio.to_thread
+    loop = asyncio.get_running_loop()
+    in_a_thread = loop.run_in_executor
 
-    async def watched(fn: Any, *args: Any) -> Any:
+    def watched(pool: Any, fn: Any, *args: Any) -> Any:
         built.append(fn.__name__)
-        return await to_thread(fn, *args)
-    monkeypatch.setattr(asyncio, "to_thread", watched)
+        return in_a_thread(pool, fn, *args)
+    monkeypatch.setattr(loop, "run_in_executor", watched)
     async with calling() as call:
         waiting = asyncio.create_task(call.session.wait_closed())
         call.voice.say("goodbye")

@@ -71,5 +71,7 @@ class Transport(Protocol):
     def clear(self) -> Playhead: ...                 # synchronous: drop unplayed audio; returns the FINAL head of the epoch it
                                                      # ended; the next write() is at cursor 0 of epoch + 1
     async def perform(self, action: str, **args: Any) -> None: ...
-    async def close(self) -> None: ...
+    async def close(self) -> None: ...               # also called after an open() that failed or was cancelled: safe then too
+    # optional (not part of the Protocol): async def gone(self) -> TransportClosed: returns when the caller has left. It may be
+    # awaited before open(); without it a hang-up is noticed only once the provider has connected
     # optional, test transports only (not part of the Protocol): def ground_truth(self) -> str | None

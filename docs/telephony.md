@@ -47,6 +47,7 @@ if __name__ == "__main__":
 - At most 10 calls at a time; set `max_calls=` to change it. More are turned away. A connection that says nothing can hold a place
   for up to 10 s.
 
+A caller who withholds the number has the caller id `None`, and with the example above a memory of their own for that call.
 A caller's number is what the phone network reports. It can be forged, so do not treat it as proof of identity.
 
 ## What is different on the phone

@@ -15,7 +15,7 @@ from easyv2v.errors import EasyV2VError, error
 from easyv2v.models import protocol as p
 from easyv2v.models.table import Resolved
 from easyv2v.prompts import text as wrappers
-from easyv2v.session.link import ANSWER_NOW, LINE_DROPPED, NO_GREETING, RETRY_S, LinkSupervisor
+from easyv2v.session.link import ANSWER_NOW, LINE_DROPPED, NO_GREETING, RETRY_S, SAY_AGAIN, LinkSupervisor
 from easyv2v.session.ports import FromModel, Input, Parts, TimerFired
 from easyv2v.steering.delivery import Pending
 from easyv2v.steering.directives import (
@@ -36,7 +36,7 @@ from easyv2v.steering.receipts import Evidence, EvidenceKind, Receipt, ReceiptBo
 from easyv2v.steering.store import DesiredState, card_tag
 from easyv2v.text import estimate_tokens
 from easyv2v.types import Floor
-from tests.session.kit import calling, codes
+from tests.session.kit import AckingModel, calling, codes
 from tests.support.build import (
     BIDI,
     DUPLEX,
@@ -903,3 +903,160 @@ async def test_words_after_a_resume_token_are_told_to_the_resumed_session() -> N
         assert call.link.setup.resume_token == "tok"
         told = " ".join(op.text for op in call.link.ops if isinstance(op, p.AppendFact))
         assert "forty two" in told and "hello there" not in told
+
+
+def asks(call: Any) -> list[str]:
+    """The requests to answer the caller that reached a model."""
+    return [op.text for op in (*call.ops(p.RequestSpeech), *call.ops(p.AppendRule)) if "waiting for your reply" in op.text]
+
+
+@pytest.mark.parametrize("row", [LIVE, BIDI])
+async def test_a_reply_that_comes_first_leaves_nothing_to_ask_for(row: str) -> None:
+    """From the new session by itself, to the caller's second try, or as a line of the app that was waiting."""
+    for how in ("by itself", "asked again", "a tell"):
+        async with calling(row) as call:
+            call.link.feed(p.ResumeToken("tok"))
+            await call.caller.says("please cancel order forty two")
+            if how == "a tell":
+                call.session.steer.tell("Order forty two is cancelled.")
+            await asyncio.sleep(0.2)
+            call.link.feed(p.Disconnected("transient", "x", "now"))
+            await call.until(lambda: len(call.model.links) == 2)
+            await asyncio.sleep(0.6)
+            if how == "asked again":
+                await call.caller.says("hello please cancel order forty two")
+                await asyncio.sleep(0.5)
+            elif how == "a tell":
+                await call.until(lambda: any("is cancelled" in getattr(op, "text", "") for op in call.link.ops))
+                await asyncio.sleep(1.0)
+            call.voice.say("sure order forty two is cancelled")
+            await asyncio.sleep(8.0)
+            assert not asks(call) and len(call.model.links) == 2, how
+
+
+@pytest.mark.parametrize("row", [LIVE, BIDI])
+async def test_nobody_is_asked_to_repeat_what_the_agent_works_on(row: str) -> None:
+    requests: list[str] = []
+
+    async def agent(request: str) -> str:
+        requests.append(request)
+        if len(requests) == 1:
+            return "Which day would you like?"
+        await asyncio.sleep(4.0)
+        return "Friday at nine is free."
+    async with calling(row, agent=agent, agent_can=["book visits"]) as call:
+        await call.caller.says("i want to book a visit")
+        call.link.feed(p.WorkCall("w1", "handoff"))
+        await call.until(lambda: any("Which day" in str(op) for op in call.link.ops))
+        await asyncio.sleep(0.5)
+        call.voice.say("which day would you like")
+        await asyncio.sleep(4.0)
+        await call.caller.says("friday morning")
+        await asyncio.sleep(0.2)
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await call.until(lambda: any("Friday at nine" in str(op) for op in call.link.ops))
+        assert len(requests) == 2
+        await asyncio.sleep(0.5)
+        call.voice.say("friday at nine is free")
+        await asyncio.sleep(8.0)
+        assert not asks(call)
+
+
+class SlowModel(AckingModel):
+    """Every connection after the first takes 0.8 s."""
+    async def connect(self, setup: p.SessionSetup, *, tap: p.WireTap, conn: int) -> StubLink:
+        await asyncio.sleep(0.8 if conn > 1 else 0.0)
+        return await super().connect(setup, tap=tap, conn=conn)
+
+
+@pytest.mark.parametrize("ready", [True, False])
+async def test_a_loss_during_a_planned_rollover_keeps_the_owed_reply(ready: bool) -> None:
+    async with calling(LIVE, model=SlowModel(row=make_row(LIVE))) as call:
+        old = call.link
+        old.feed(p.GoingAway(80.0, "expires"))
+        await asyncio.sleep(0.4)
+        call.caller.starts()                                   # no switch point any more
+        await asyncio.sleep(1.0 if ready else 0.2)
+        old.caller_says("please cancel order forty two")
+        call.caller.stops()
+        old.feed(p.Disconnected("transient", "x", "now"))
+        await asyncio.sleep(5.0)
+        assert len(call.model.links) == 2 and [event.how for event in call.got(ev.LinkRestored)] == ["rollover"]
+        assert len(asks(call)) == 1
+
+
+async def test_a_session_that_owes_a_reply_is_not_replaced() -> None:
+    async with calling(LIVE) as call:
+        call.caller.starts()
+        await asyncio.sleep(0.5)
+        call.link.feed(p.GoingAway(80.0, "expires"))
+        call.caller.words("please cancel order forty two")
+        await asyncio.sleep(0.1)
+        call.caller.stops()
+        await asyncio.sleep(6.0)                               # a slow model
+        assert len(call.model.links) == 1
+        call.voice.say("order forty two is cancelled")
+        await asyncio.sleep(4.0)
+        assert len(call.model.links) == 2 and not asks(call)
+    async with calling(LIVE) as call:                          # words that need no reply hold it up for ten seconds only
+        call.link.feed(p.GoingAway(80.0, "expires"))
+        await call.caller.says("okay that is all")
+        await asyncio.sleep(9.0)
+        assert len(call.model.links) == 1
+        await asyncio.sleep(2.0)
+        assert len(call.model.links) == 2 and not asks(call)
+
+
+@pytest.mark.parametrize("row", [LIVE, BIDI, DUPLEX])
+@pytest.mark.parametrize("in_the_gap", [True, False])
+async def test_words_without_a_transcript_are_owed_a_reply(row: str, in_the_gap: bool) -> None:
+    async with calling(row, model=SlowModel(row=make_row(row))) as call:
+        await call.caller.says("hello there how are you")
+        await asyncio.sleep(0.5)
+        call.voice.say("fine thanks")
+        await asyncio.sleep(4.0)
+        call.caller.starts()
+        await asyncio.sleep(1.5)
+        if not in_the_gap:
+            call.caller.stops()
+            await asyncio.sleep(0.2)                           # its transcript is still on the way
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await asyncio.sleep(0.4)
+        if in_the_gap:
+            call.caller.stops()
+        await asyncio.sleep(4.0)
+        assert len(call.model.links) == 2
+        if row == DUPLEX:
+            assert ANSWER_NOW in str(call.link.setup)
+        else:
+            assert [text.endswith(SAY_AGAIN) for text in asks(call)] == [True]
+
+
+async def test_a_reply_that_the_loss_cut_off_is_still_owed() -> None:
+    async with calling(LIVE) as call:
+        await call.caller.says("please cancel order forty two")
+        await asyncio.sleep(0.5)
+        call.voice.say("sure i can do that for you let me see")
+        await asyncio.sleep(1.0)
+        call.voice.shut_up(at_once=True)
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await call.until(lambda: len(call.model.links) == 2)
+        assert call.link.setup.seed[-2].text.startswith("sure") and call.link.setup.seed[-2].text.endswith("[interrupted]")
+        await asyncio.sleep(3.0)
+        assert len(asks(call)) == 1 and call.got(ev.AssistantSaid)[-1].interrupted
+        call.voice.say("order forty two is cancelled")
+        await asyncio.sleep(4.0)
+        assert not call.got(ev.AssistantSaid)[-1].interrupted
+        call.link.feed(p.Disconnected("transient", "x", "now"))       # after a whole reply nothing is owed
+        await asyncio.sleep(4.0)
+        assert len(asks(call)) == 1
+
+
+async def test_a_greeting_that_the_loss_cut_off_is_not_a_reply() -> None:
+    async with calling(LIVE) as call:
+        call.voice.say("welcome to bright dental how can i help you today")
+        await asyncio.sleep(1.0)
+        call.voice.shut_up(at_once=True)
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await asyncio.sleep(12.0)
+        assert not asks(call)

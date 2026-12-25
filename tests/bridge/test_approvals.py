@@ -16,7 +16,7 @@ from easyv2v.profiles import BridgePolicy
 from easyv2v.steering.directives import QuestionLine, Say
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.testing.rehearse import rehearse
-from easyv2v.testing.script import on_caller
+from easyv2v.testing.script import on_caller, on_tell
 from easyv2v.tools import tool
 from easyv2v.types import TaskRecord, TaskStatus
 from tests.support.build import BIDI, LIVE, make_clip, make_row
@@ -334,7 +334,8 @@ async def test_the_listener_hears_of_the_pause_before_the_question_goes_out() ->
 
 @pytest.mark.parametrize("like", ["openai/gpt-live-1.2", BIDI])
 @pytest.mark.parametrize("reply,books", [("yes please", True), ("yeah no", False), ("yeah hold on", False), ("yes cancel", False),
-                                         ("yes Thursday instead", False)])
+                                         ("yes Thursday instead", False), ("yes let me ask my wife", False), ("yes at noon", False),
+                                         ("yes, that suits me", True), ("Friday works for me", True)])
 def test_the_tool_waits_for_the_whole_reply_in_a_real_session(like: str, reply: str, books: bool) -> None:
     """The last word is transcribed after the sound has ended."""
     booked: list[str] = []
@@ -355,3 +356,38 @@ def test_the_tool_waits_for_the_whole_reply_in_a_real_session(like: str, reply: 
         call.caller_says(reply)
         call.run_for(5.0)
         assert booked == (["Friday"] if books else [])
+
+
+@pytest.mark.parametrize("like", ["openai/gpt-live-1.2", BIDI])
+@pytest.mark.parametrize("amount,spoken,refunds", [
+    (50.0, "Shall I refund fifty dollars?", True), (49.9, "Shall I refund forty-nine dollars and ninety cents?", True),
+    (49.99, "Shall I refund 49.99 dollars?", True), (49.9, "Shall I refund forty-nine dollars and nine cents?", False)])
+def test_a_float_amount_can_be_confirmed(like: str, amount: float, spoken: str, refunds: bool) -> None:
+    refunded: list[float] = []
+
+    @tool(effect="irreversible", confirm="Shall I refund {amount} dollars?")
+    def refund(amount: float) -> str:
+        """Refund an amount."""
+        refunded.append(amount)
+        return "refunded"
+
+    async def agent(task: BrainTask, ctx: BrainContext) -> str:
+        return str(await ctx.tools.call(refund, amount=amount))
+    app = VoiceApp("You are a clerk.", agent=agent, agent_can=["refund"], journal=False)
+    script = [on_caller("refund").hands_off(), on_tell("Shall I").says(spoken).always()]
+    with rehearse(app, agent=agent, like=like, script=script) as call:
+        call.caller_says("please refund me")
+        call.run_until(lambda rehearsal: rehearsal.voice_said("Shall I refund"), limit_s=30.0)
+        call.run_for(1.0)
+        call.caller_says("yes please")
+        call.run_for(5.0)
+        assert refunded == ([amount] if refunds else [])
+
+
+async def test_a_reply_is_read_with_the_values_of_a_recorded_question() -> None:
+    for text, kind in (("yes, Friday", "yes"), ("yes, Thursday", "unclear")):
+        s = Setup()
+        asked = await s.ask(Question(make_clip("Do you want it?"), clarify=0), ("Friday",))
+        s.receipt.move(ReceiptState.ENFORCED, effect=s.runtime.now)
+        s.says(text)
+        assert (await asked).kind == kind, text

@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from easyv2v.events import CallerSaid, FactsChanged, StageChanged
+from easyv2v.journal.writer import Journal, read_journal
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.steering.stages import Stage
 from tests.session.invariants import Checker
@@ -81,3 +84,23 @@ async def test_sync_handlers_run_on_the_loop() -> None:
         assert seen == [threading.get_ident()]
     finally:
         await call.session.stop(force=True)
+
+
+async def test_a_call_ends_although_every_thread_of_the_pool_is_blocked(tmp_path: Path) -> None:
+    release = threading.Event()
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+    call = make_call()
+    call.session._journal = Journal(tmp_path / "call.jsonl", session_id=call.session.id, wire=False)
+    await call.session.start()
+    blocked = asyncio.create_task(asyncio.to_thread(release.wait, 30))       # a synchronous tool whose backend hangs
+    try:
+        async with asyncio.timeout(5):
+            report = await call.session.stop(force=True)
+        assert report.reason == "stopped" and not call.session._lifecycle.errors
+        written = call.session._journal._thread
+        assert written is not None and not written.is_alive()                # flushed to its end
+        assert "session_ended" in [record["name"] for record in read_journal(tmp_path / "call.jsonl")]
+        assert not blocked.done()
+    finally:
+        release.set()
+        await blocked

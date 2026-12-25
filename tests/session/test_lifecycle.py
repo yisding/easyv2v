@@ -7,20 +7,25 @@ from typing import Any
 
 import pytest
 
+from easyv2v.audio.formats import AudioFormat
 from easyv2v.errors import EasyV2VError, error
 from easyv2v.events import CallerSaid, SessionEnded
 from easyv2v.models import protocol as p
 from easyv2v.session import lifecycle
 from easyv2v.session.lifecycle import Budget, Host
 from easyv2v.session.ports import Input, TimerFired
+from easyv2v.session.session import Session
 from easyv2v.steering.directives import AnswerLine, Tell
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.steering.stages import Stage
 from easyv2v.tools import Allow
+from easyv2v.transports.memory import MemoryTransport
+from easyv2v.transports.twilio import TwilioTransport
 from easyv2v.types import TaskStatus
 from tests.session.kit import EPOCH_S, Call, calling, codes, make_call
 from tests.session.test_session import Agent
-from tests.support import make_clip
+from tests.support import StubModel, make_clip
+from tests.transports.rig import FakePhone
 
 pytestmark = pytest.mark.virtual_time
 
@@ -254,6 +259,65 @@ async def test_stop_while_connecting() -> None:
     with pytest.raises(EasyV2VError) as failed:
         await starting
     assert failed.value.code == "EASYV2V_E408"
+
+
+async def test_a_caller_who_hangs_up_while_the_provider_connects_ends_the_call() -> None:
+    """Nobody reads the transport until the provider has answered, which it may never do."""
+    phone = FakePhone()
+    model, connects = StubModel(), 0
+    session = Session(model=model, transport=TwilioTransport(phone, "MZ1"), journal=False)
+
+    async def mute(*args: Any, **kwargs: Any) -> Any:
+        nonlocal connects
+        connects += 1
+        await asyncio.sleep(12.0)
+        raise TimeoutError
+    model.connect = mute                                                 # type: ignore[method-assign]
+    starting = asyncio.create_task(session.start())
+    for _ in range(150):                                                 # 3 s of a caller who says hello
+        phone.answer({"event": "media", "streamSid": "MZ1", "media": {"payload": "/w=="}})
+        await asyncio.sleep(0.02)
+    phone.answer({"event": "stop", "streamSid": "MZ1"})
+    left = asyncio.get_running_loop().time()
+    with pytest.raises(EasyV2VError) as failed:
+        await starting
+    assert failed.value.code == "EASYV2V_E408" and asyncio.get_running_loop().time() - left < 0.5
+    assert (await session.wait_closed()).reason == "caller_left"
+    await asyncio.sleep(60.0)
+    assert connects == 1
+
+
+async def test_a_transport_that_was_opened_halfway_is_closed() -> None:
+    class Room(MemoryTransport):
+        """Joins a room, and then something goes wrong."""
+        closes = 0
+
+        def __init__(self, *, hangs: bool) -> None:
+            super().__init__()
+            self.hangs = hangs
+
+        async def open(self, input_format: AudioFormat, output_format: AudioFormat) -> None:
+            await asyncio.sleep(1000.0 if self.hangs else 0.0)
+            raise RuntimeError("the room is full")
+
+        async def close(self) -> None:
+            self.closes += 1
+            await super().close()
+    room = Room(hangs=False)
+    with pytest.raises(RuntimeError, match="full"):
+        await make_call(transport=room).session.start()
+    assert room.closes == 1
+    for how in ("stop", "cancel"):
+        call = make_call(transport=(room := Room(hangs=True)))
+        starting = asyncio.create_task(call.session.start())
+        await asyncio.sleep(1.0)
+        if how == "stop":
+            await call.session.stop()
+        else:
+            starting.cancel()
+        with pytest.raises((EasyV2VError, asyncio.CancelledError)):
+            await starting
+        assert room.closes == 1, how
 
 
 async def test_no_waiter_hangs_after_stop() -> None:

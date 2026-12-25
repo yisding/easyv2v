@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,6 +23,7 @@ from easyv2v.steering.directives import (
     Tell,
     Window,
     any_speech,
+    carries,
     conveys,
     kind_of,
     words_of,
@@ -103,6 +103,7 @@ class Verifier:
     def __init__(self, row: ModelRow, language: str) -> None:
         self.allows: Callable[[str], str | None] | None = None
         self._language = language
+        self._nouns_look_like_names = language.lower()[:2] in ("de", "lb")
         self._reads_numbers = _text.has_table(language)    # "tres" is 3 only where the number words are known
         self._times = row.capabilities.transcript_times
         self._tail_s: float = row.behaviour.transcript_tail_s.value
@@ -364,10 +365,12 @@ class Verifier:
             return ""
         if self._wordless(watch):
             return "speech without a transcript"
-        asked = re.sub(r"\[task [^\]]*\]", "", str(getattr(watch.receipt.directive, "text", "")))
         if (not self._reads_numbers and watch.expect.polarity == "must" and any(watch.said.values())
-                and any(map(str.isdigit, asked))):
+                and any(map(str.isdigit, watch.expect.label))):
             return f"a number may have been said in words, which are not known for language {self._language!r}"
+        if (self._nouns_look_like_names and watch.expect.label.startswith("conveys ")
+                and any(_reworded(_own_words(watch.receipt.directive), said, self._language) for said in watch.said.values())):
+            return f"another noun may have been used, and language {self._language!r} writes nouns as names"
         return ""
 
 
@@ -377,6 +380,13 @@ def _takes_anything(expect: Expect | None) -> bool:
         return expect is not None and expect.polarity == "must" and bool(expect.match(_NO_WORDS))
     except Exception:                                      # the app's own code; _match() reports it
         return False
+
+
+def _reworded(line: str, said: str, language: str) -> bool:
+    """Were all numbers of the line heard, and at least half of its capitalised words?"""
+    values = _text.key_values(line, language)
+    heard = [value for value in values if carries([value], language=language).match(said)]
+    return set(values) - set(heard) <= {value for value in values if not value[0].isdigit()} and 0 < len(values) <= 2 * len(heard)
 
 
 def _nearly(watch: _Watch) -> str:
