@@ -1,0 +1,80 @@
+{
+ "Session": {
+  "SessionStarted": "The call is up. `notes` holds the coded startup warnings, `row_digest` identifies the model settings in use",
+  "SessionEnded": "The call is over. `reason` says why, for example `caller_left`, `idle` or an error code",
+  "LinkLost": "The connection to the voice model dropped",
+  "LinkRestored": "A new connection has taken over, and how the conversation was carried to it",
+  "ContextReasserted": "The provider compacted its context, so the stage, the shared facts and the guides in force were sent again"
+ },
+ "Caller": {
+  "CallerStarted": "The caller began to make a sound",
+  "CallerStopped": "The caller's utterance ended. `last_voiced_at` is None on a transport without voice detection",
+  "CallerPartial": "A piece of the caller's transcript",
+  "CallerSaid": "What the caller said, as the model transcribed it. `settled`: the caller has been quiet long enough for the turn to count",
+  "KeyPress": "The caller pressed a key on the phone",
+  "StopPhrase": "The caller's words began with a stop phrase such as \"stop\" or \"never mind\""
+ },
+ "Assistant": {
+  "AssistantStarted": "The caller began to hear the voice. `in_force`: the directives that applied then",
+  "AssistantText": "A piece of the voice's transcript, heard or not",
+  "AssistantStopped": "The caller stopped hearing this utterance",
+  "AssistantSaid": "What the caller heard of an utterance, and in `unheard` what was generated and not heard",
+  "ClipPlayed": "One of your recordings played. `fraction` 1.0 with `confirmed` means to its end, as the device reported",
+  "ClipReplayed": "A tool was refused because the caller has not heard a recording to its end, so it is played again",
+  "GreetingMissed": "The voice did not greet, and there was no recording to play instead"
+ },
+ "Playback": {
+  "BargeIn": "The caller talked over the voice: the volume was lowered, then the speech was cut, or the sound was dismissed as noise",
+  "OutputClosed": "The voice was silenced. `owner` says by what",
+  "OutputReopened": "The caller can hear the voice again",
+  "SpeechResumed": "The interruption was a noise, so the voice goes on. `lost_text` is what the caller missed",
+  "HoldChanged": "A monitor's hold was armed or released; the times are what this change added",
+  "Underrun": "Audio from the model came too late, which left a gap"
+ },
+ "Steering": {
+  "DirectiveIssued": "Your code, a stage, a director or the engine asked something of the voice",
+  "DirectiveState": "The receipt of a directive has a new state",
+  "SteerDropped": "A directive or action of a director or monitor was dropped before it was issued, for example because it was stale",
+  "NoteSpoken": "The voice began to speak right after a silent note"
+ },
+ "Stages": {
+  "StageChanged": "The call is in another stage. `before` is empty on the first one",
+  "StageRefused": "A move that the stage does not allow",
+  "StageNotApplied": "The model still acted as if in the old stage. What tools may do had changed already",
+  "FactsChanged": "Your code wrote to `facts`"
+ },
+ "Tasks": {
+  "TaskChanged": "A task has a new status or revision",
+  "TaskProgress": "The agent reported progress",
+  "AnswerTold": "Whether the caller has heard the answer. `told` is a `Told` value; `answer_ms` is None unless it was heard",
+  "HandoffRecovered": "The voice did not hand over, so a rule started the task",
+  "HandoffAdopted": "A hand-off belonged to a task that was already open",
+  "HandoffIgnored": "A hand-off started nothing, for example because it came with no words",
+  "StaleResultDropped": "The answer of an outdated revision was dropped",
+  "StatusAsked": "The caller asked how the work is going"
+ },
+ "Tools": {
+  "ToolRequested": "The agent or the voice wants to run a tool",
+  "ToolDenied": "The tool did not run. `rule` says which check refused it",
+  "ToolWaiting": "The tool waits, for example for the caller's yes. `for_` says for what",
+  "ToolFinished": "The tool ended. `replayed`: it was not run again, the recorded result was returned",
+  "QuestionAsked": "A question to the caller was opened",
+  "QuestionAnswered": "The question was closed. `kind` is `yes`, `no`, `text`, `unclear`, `timeout`, `superseded` or `closed`"
+ },
+ "Oversight": {
+  "DirectorActed": "A director returned one or more actions",
+  "MonitorTripped": "A monitor blocked what the voice said. `escaped_ms`: how much of it the caller heard",
+  "SpeechUntranscribed": "The voice spoke and no transcript came. `action` says what was done",
+  "ClaimUnbacked": "The voice said that something was done, and no finished write stands behind it",
+  "PromiseUnbacked": "The voice promised to look something up, and handed nothing over"
+ },
+ "Metrics and health": {
+  "ReplyTimed": "The timing of one reply. A value is None where nothing could be measured",
+  "DeadAir": "A silence has ended. `explained`: a task was open and the caller had heard that it was",
+  "ModelStuck": "The model does not react",
+  "ProviderNotice": "The provider sent a notice or a non-fatal error",
+  "AudioGap": "Reserved for lost caller audio. This version never emits it",
+  "ConsumerLagged": "A subscriber was too slow, so events were dropped for it. The call was not delayed",
+  "Problem": "Something went wrong. `code` is an error code or a short name"
+ }
+}

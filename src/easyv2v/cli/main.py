@@ -10,14 +10,16 @@ import json
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
-from easyv2v import app as surface
-from easyv2v.errors import EasyV2VError, error, explain
+from easyv2v import app as surface, events
+from easyv2v.audio.formats import AudioFormat
+from easyv2v.errors import _REGISTRY, EasyV2VError, error, explain
+from easyv2v.models.capabilities import Capabilities, Channel
 from easyv2v.models.table import model_row, resolve_model
 from easyv2v.profiles import BALANCED, FAST, STRICT, BridgePolicy
 from easyv2v.steering.planner import latency_table, lowering_table
@@ -120,7 +122,8 @@ def _parser() -> _Parser:
     views = replay.add_mutually_exclusive_group()
     for view in ("steer", "tasks", "wire"):
         views.add_argument(f"--{view}", action="store_true")
-    command("docs", "List the documents and the question that each one answers.")
+    docs = command("docs", "List the documents and the question that each one answers.")
+    docs.add_argument("--write", metavar="DIR", type=Path, help="render the generated documents into this checkout")
     return parser
 
 
@@ -226,8 +229,98 @@ def _init(args: argparse.Namespace) -> Output:
 
 
 def _docs(args: argparse.Namespace) -> Output:
+    if args.write is not None:
+        pages = generated_docs(args.write)
+        for name, text in pages.items():
+            (args.write / name).parent.mkdir(parents=True, exist_ok=True)
+            (args.write / name).write_text(text, encoding="utf-8")
+        return Output(f"Wrote {', '.join(pages)}", {"files": list(pages)})
     routes = json.loads(_data("routes.json"))
     return Output("\n".join(f"{route['path']:<26}{route['question']}" for route in routes), {"routes": routes})
+
+
+# ---- the generated documents ---------------------------------------------------------------------------------
+
+_GENERATED = {"docs/latency.md": "latency.md", "docs/models.md": "models.md", "docs/reference/errors.md": "errors.md",
+              "docs/reference/events.md": "events.md", "llms.txt": "llms.txt"}
+
+
+def generated_docs(root: Path) -> dict[str, str]:
+    """path -> text: each document that is rendered from the code, and the README with the demo's output of today."""
+    if not (root / "README.md").is_file():
+        raise error("E501", message=f"{root} is not a checkout of easyv2v", fix="run it in the repository: easyv2v docs --write .")
+    demo = _parser().parse_args(["demo"])
+    demo.json = True                                                 # a fixed width, whatever the terminal
+    shown = importlib.import_module("easyv2v.cli.demo").run(demo).text
+    readme = re.sub(r"(<!-- generated: demo -->\n).*?(<!-- end -->)", lambda found: f"{found[1]}```text\n{shown}\n```\n{found[2]}",
+                    (root / "README.md").read_text(encoding="utf-8"), flags=re.S)
+    sections = {part.partition("\n")[0]: part.partition("\n")[2].strip() for part in readme.split("\n## ")}
+    sources: Mapping[str, Callable[[str], str]] = {
+        "latency": lambda _: _markdown(latency_table(_rows(), BALANCED, BridgePolicy())),
+        "lowering": lambda _: _markdown(lowering_table(_rows())),
+        "profiles": lambda _: _markdown([
+            {"": f"`{item.name}`", **{profile.name: str(getattr(profile, item.name)) for profile in (FAST, BALANCED, STRICT)}}
+            for item in fields(BALANCED) if item.name != "name"]),
+        "capabilities": lambda _: _capabilities(),
+        "behaviour": _behaviour,
+        "value": lambda name: _doctor()._settings(_rows()[name.split()[0]])[name.split()[1]]["value"],
+        "errors": _errors,
+        "events": lambda _: _events(),
+        "routes": lambda _: "\n".join(f"- [{route['path']}]({route['path']}): {route['question']}"
+                                      for route in json.loads(_data("routes.json"))),
+        "topic": lambda name: re.sub(r"\n\n[^\n]+:$", "", _data(f"topics/{name}.md").strip()),    # without the line that leads in a table
+        "exports": lambda module: ", ".join(name for name in importlib.import_module(module).__all__ if name != "__version__"),
+        "readme": sections.__getitem__,
+    }
+    return {"README.md": readme, **{
+        path: re.sub(r"\{\{(\w+):?(.*?)\}\}", lambda found: sources[found[1]](found[2]), _data(f"docs/{template}"))
+        for path, template in _GENERATED.items()}}
+
+
+def _markdown(rows: Sequence[Mapping[str, str]]) -> str:
+    lines = [list(rows[0]), ["---"] * len(rows[0]), *(list(row.values()) for row in rows)]
+    return "\n".join(f"| {' | '.join(cell.replace('|', chr(92) + '|') for cell in line)} |" for line in lines)
+
+
+def _doctor() -> Any:
+    return importlib.import_module("easyv2v.cli.doctor")             # it imports this module
+
+
+def _capabilities() -> str:
+    def cell(value: object) -> str:
+        if isinstance(value, Channel):
+            notes = [value.strength.name.lower(), *(["acknowledged"] if value.acked else []),
+                     *([value.carrier.replace("_", " ")] if value.carrier != "any_time" else []),
+                     *([f"cuts speech: {value.cuts_speech}"] if value.cuts_speech != "no" else [])]
+            return ", ".join(notes) if value.strength else "-"
+        if isinstance(value, AudioFormat):
+            return f"{value.encoding} {value.rate}"
+        if isinstance(value, tuple | frozenset):
+            return ", ".join(sorted(map(cell, value)) if isinstance(value, frozenset) else map(cell, value)) or "-"
+        return {True: "yes", False: "no", None: "-"}[value] if value is None or isinstance(value, bool) else str(value)
+    rows = _rows()
+    return _markdown([{"": f"`{item.name}`", **{name: cell(getattr(row.capabilities, item.name)) for name, row in rows.items()}}
+                      for item in fields(Capabilities) if item.name not in ("provider", "model")])
+
+
+def _behaviour(model: str) -> str:
+    return _markdown([{"Key": f"`{key}`", "Value": item["value"], "Grade": item["grade"], "Source": item["source"],
+                       "Probe": item["probe"]} for key, item in _doctor()._settings(_rows()[model]).items()])
+
+
+def _errors(prefix: str) -> str:
+    return "\n\n".join(f"### {code}\n\n**{entry.message[0].upper()}{entry.message[1:]}.** {entry.cause}\n\nFix: {entry.fix}."
+                       for code, entry in _REGISTRY.items() if code.startswith(prefix))
+
+
+def _events() -> str:
+    base, parts = {item.name for item in fields(events.Event)}, []
+    for group, notes in json.loads(_data("docs/events.json")).items():
+        parts += [f"## {group}", _markdown([
+            {"Event": f"`{name}`", "When": note, "Fields": ", ".join(
+                f"`{item.name}: {item.type}`" for item in fields(getattr(events, name)) if item.name not in base) or "-"}
+            for name, note in notes.items()])]
+    return "\n\n".join(parts)
 
 
 _HERE = {"explain": _explain, "init": _init, "docs": _docs}          # the others live in modules of their own

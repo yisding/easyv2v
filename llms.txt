@@ -1,0 +1,120 @@
+# easyv2v
+
+> A Python framework that puts a speech-to-speech model in front of your own text agent, lets your code steer the conversation while it runs, and reports whether the steering worked. Version 0.1.0, unreleased. Nothing has been verified against a live provider yet.
+
+This file is generated: `easyv2v docs --write .`
+
+## Rules for coding assistants
+
+1. Never treat `acked` or `delivered` as success. `receipt.proven` is the only success-shaped property.
+2. `done` is not `told`. A task can finish without the caller having heard its answer: check `task.told`.
+3. Put what must happen in a stage, a tool rule or a clip. Text sent to the voice is a request.
+4. Declare the `effect` of every tool: `read`, `write` or `irreversible`. An undeclared tool counts as a write.
+5. Say who approves: the caller (`ToolRule(confirm=...)`) or your code (`ToolRule(gate=...)`). Never let a caller approve their own money.
+6. Await receipts outside audio handlers. Some settle only after the caller has heard the words.
+7. Test each steering rule once with `rehearse(app, obedience=0.0)`. It shows what is enforced, and not only asked for.
+
+## Documents
+
+- [README.md](README.md): What is easyv2v, and how do I hear it work?
+- [docs/steering.md](docs/steering.md): How do I steer a voice while it talks, and how do I know that it worked?
+- [docs/latency.md](docs/latency.md): What does each kind of steering cost, and what do the profiles change?
+- [docs/agents.md](docs/agents.md): How do I connect the agent I already have?
+- [docs/tasks.md](docs/tasks.md): What happens between a hand-off and the moment the caller has heard the answer?
+- [docs/stages.md](docs/stages.md): How do I limit what the agent may do at each step of the call?
+- [docs/oversight.md](docs/oversight.md): How can my code watch a call and step in?
+- [docs/models.md](docs/models.md): What can each voice model do, and how sure are we?
+- [docs/testing.md](docs/testing.md): How do I test steering with no key and no microphone?
+- [docs/telephony.md](docs/telephony.md): How do I answer phone calls through Twilio?
+- [docs/when-not.md](docs/when-not.md): When should I not use this?
+- [docs/architecture.md](docs/architecture.md): How is it built, and what always holds?
+- [docs/reference/errors.md](docs/reference/errors.md): What does this error code mean, and what do I change?
+- [docs/reference/events.md](docs/reference/events.md): Which events can I subscribe to?
+- [examples/](examples/): One runnable file per topic. Each runs without a key with `--scripted`.
+
+## The verbs
+
+How do I steer a voice while it talks?
+
+Six verbs, on session.steer and on current_call().steer. Each returns a receipt at once; await it for its final state.
+
+  note("...")      a fact, silently. Costs nothing. Requested: the model may use it from its next turn on
+  guide("...")     a rule for how to behave. Lands at a safe moment, within 8 s; when that time is up it may cut a sentence
+  tell("...")      have it said in the model's own words, then checked against what the caller heard. Offered twice at most
+  say(clip)        exact words, as our own audio. Enforced: our player plays it and knows how much was heard
+  silence()        stop now. Enforced locally: the caller hears nothing more within one transport clear
+  correct("...")   silence, then a correction. The silence is enforced, the correction is requested and checked
+
+when="soon" (the default) waits for a safe moment. when="now" may cut the sentence that is being spoken.
+await session.rebase() is no verb: it replaces the provider's session and carries the conversation over.
+Steering text never limits what an agent can do. Use stages, ToolRule(confirm=...) or ToolRule(gate=...): code decides those.
+`easyv2v explain steering` and docs/models.md list how each directive reaches each model.
+
+## Receipts
+
+What does a receipt tell me?
+
+Every directive returns a receipt. `receipt.proven` is the only property that means success.
+
+  in progress
+    held          waiting here for a safe moment; nothing was written
+    sent          written to the socket; the provider has not confirmed it
+    acked         the provider placed it on its timeline. Not applied, not spoken
+    playing       a clip is being played
+  proven
+    enforced      our code or our player did it, and our ledger shows it
+    observed      the check matched words that the caller heard
+  not proven
+    delivered     handed over; nobody claims that the model complied
+    failed        the check missed, although we could hear everything
+    cut_off       the model said it, but the audio was cut before the caller heard it
+    inconclusive  the evidence was impaired (no transcript, for example), so nobody can say
+    lost          the connection died before we learned whether it had arrived
+  never took effect
+    superseded    replaced by a newer directive with the same key
+    expired       no safe moment came in time, or its lifetime ended first
+    cancelled     withdrawn, stale, or the call ended
+    refused       impossible here, weaker than min_strength, or rejected by the provider; the receipt carries the code
+
+A voice can accept an instruction and ignore it. So never treat acked or delivered as success. raise_if_failed() raises E409.
+Await receipts outside audio handlers: some settle only after the caller has heard the words.
+
+## What is enforced, and what is only requested
+
+| Our code proves | We can only request |
+|---|---|
+| a tool did not run, or ran once | that the voice does not say it ran |
+| audio did not reach the caller's speaker | that the voice knows it was not heard |
+| a recording was played to its end | that the voice does not repeat it |
+| the stage changed, and with it what tools may do | that the voice talks as if it had changed |
+| a write was admitted under the newest version of the request | that the transcript of the request was right |
+| words that match a check were transcribed and played | that our directive caused them |
+
+The proof reaches as far as the transport can see: the audio device, the web page, or Twilio's report that a piece of audio was
+played. Tools are covered when they run through the gate. What your agent does outside its tools is not, and neither are tools that
+a vendor runs on its own servers. The startup banner names those that easyv2v can see.
+
+## What we do not promise
+
+| Not promised | Why | What to use |
+|---|---|---|
+| A note is silent | On gpt-live-1.2, six of six notes sent into a quiet line coincided with speech in one test | Notes wait for a better moment by default; your agent gets every fact at once |
+| The model says exact words | Vendors call prompted wording best effort | `steer.say(clip)`: our audio, our player |
+| It listens without speaking | No model has such a mode | `steer.silence()`: the caller hears nothing; the model still believes it spoke |
+| Every request reaches the agent | Voices forget hand-offs | Recovery, which catches the clear cases and counts the rest. How many it catches is not measured |
+| Text steering on gemini-live-duplex-1 | It accepts no text after the call has started | Tool results, clips, `session.rebase()` |
+| The transcript is what the caller said | It is the model's report | Gates in your code, and a confirmation by the caller |
+| A fixed limit on silence while your agent works | The spoken "still working" is a request | `BridgePolicy(waiting_clip=...)` or `speaker=`: our audio, 12 to 14 s after the last sound in our offline tests |
+| Spoken yes and no, stop words and recovery phrases in every language | The phrase tables exist for English only | `ToolRule(gate=...)`; in another language every spoken confirmation counts as a no (W111) |
+
+If every word must be approved before it is heard, use a pipeline of speech-to-text, text model and text-to-speech instead:
+[docs/when-not.md](docs/when-not.md).
+
+## Public names
+
+- `easyv2v`: VoiceApp, Session, SessionReport, ConversationView, Facts, current_call, Profile, FAST, BALANCED, STRICT, BridgePolicy, IdlePolicy, Limits, Stage, Exit, StageDecision, Clip, Note, Guide, Tell, Say, Silence, Correct, Directive, Expect, mentions, matches, conveys, words_of, never, judged, Receipt, ReceiptRecord, ReceiptState, Plan, Strength, LatencyClass, TaskRecord, TaskStatus, Told, tool, ToolSpec, ToolRule, ToolCall, ToolRefused, Allow, Deny, AskCaller, end_call, Brain, BrainTask, BrainContext, BrainEvent, Progress, Answer, Question, Reply, Director, DirectorPolicy, agent_director, GoToStage, StopWork, EndCall, Monitor, Speech, Block, Action, EasyV2VError
+- `easyv2v.events`: the event classes, see docs/reference/events.md
+- `easyv2v.models`: GPTLive, GeminiLive, GeminiDuplex, Slot, Resolved, resolve, model_row, resolve_model, register_model, voice_model
+- `easyv2v.brains`: OpenAIAgents, PydanticAI, LangGraph, EasyV2VGate, stateless, tool_loop, Chat, ChatReply, ChatToolCall, register_brain, Deps, Memory
+- `easyv2v.transports`: LocalTransport, BrowserTransport, TwilioTransport, MemoryTransport
+- `easyv2v.testing`: ScriptedVoiceModel, ScriptedBrain, Wait, Call, Ask, Caller, Fault, on_start, on_caller, on_note, on_guide, on_tell, on_answer, on_stop_order, on_silence, at, assert_heard, assert_not_heard, assert_receipt, assert_event, assert_task, assert_tool_denied, assert_tool_ran, assert_wire, assert_steer_latency, assert_no_added_delay, assert_every_handoff_answered, assert_every_answer_told, assert_longest_silence, rehearse, run_scenario

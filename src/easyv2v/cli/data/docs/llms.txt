@@ -1,0 +1,46 @@
+# easyv2v
+
+> A Python framework that puts a speech-to-speech model in front of your own text agent, lets your code steer the conversation while it runs, and reports whether the steering worked. Version 0.1.0, unreleased. Nothing has been verified against a live provider yet.
+
+This file is generated: `easyv2v docs --write .`
+
+## Rules for coding assistants
+
+1. Never treat `acked` or `delivered` as success. `receipt.proven` is the only success-shaped property.
+2. `done` is not `told`. A task can finish without the caller having heard its answer: check `task.told`.
+3. Put what must happen in a stage, a tool rule or a clip. Text sent to the voice is a request.
+4. Declare the `effect` of every tool: `read`, `write` or `irreversible`. An undeclared tool counts as a write.
+5. Say who approves: the caller (`ToolRule(confirm=...)`) or your code (`ToolRule(gate=...)`). Never let a caller approve their own money.
+6. Await receipts outside audio handlers. Some settle only after the caller has heard the words.
+7. Test each steering rule once with `rehearse(app, obedience=0.0)`. It shows what is enforced, and not only asked for.
+
+## Documents
+
+{{routes}}
+- [examples/](examples/): One runnable file per topic. Each runs without a key with `--scripted`.
+
+## The verbs
+
+{{topic:steering}}
+`easyv2v explain steering` and docs/models.md list how each directive reaches each model.
+
+## Receipts
+
+{{topic:receipts}}
+
+## What is enforced, and what is only requested
+
+{{readme:What is enforced, and what is only requested}}
+
+## What we do not promise
+
+{{readme:What we do not promise}}
+
+## Public names
+
+- `easyv2v`: {{exports:easyv2v}}
+- `easyv2v.events`: the event classes, see docs/reference/events.md
+- `easyv2v.models`: {{exports:easyv2v.models}}
+- `easyv2v.brains`: {{exports:easyv2v.brains}}
+- `easyv2v.transports`: {{exports:easyv2v.transports}}
+- `easyv2v.testing`: {{exports:easyv2v.testing}}
