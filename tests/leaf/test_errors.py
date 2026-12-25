@@ -31,7 +31,8 @@ def test_the_fix_names_what_the_specification_asks_for() -> None:
     for code, parts in {"E101": ["agent="], "E102": ["register_model"], "E106": ["Agent(", "tool_loop("],
                         "E116": ["ScriptedBrain", "PydanticAI", "Agents SDK", "LangChain"], "E202": ["uv add"],
                         "E201": ["OPENAI_API_KEY", "GEMINI_API_KEY", "easyv2v demo"], "E411": ['"allow_writes": True'],
-                        "W107": ["agent_can="]}.items():
+                        "E112": ["session_factory=", "directors=[MyDirector]"], "W107": ["agent_can="],
+                        "W111": ['language="en"', "stop_phrases=", "ToolRule.gate"]}.items():
         assert all(part in error(code).fix for part in parts), code
 
 
@@ -56,6 +57,13 @@ def test_errors_can_be_copied_between_threads_and_processes() -> None:
     assert (made.code, made.context) == ("EASYV2V_E305", {"task": "t1"}) and made.fix
 
 
+def test_a_language_without_phrases_has_a_code() -> None:
+    made = error("W111")
+    assert (made.code, made.message) == ("EASYV2V_W111", "no phrase table for this language")
+    assert error("EASYV2V_W111").fix == made.fix and f"Fix: {made.fix}" in explain("W111")
+    assert "Warning" in explain("W111") and "W111" in errors._REGISTRY
+
+
 def test_explain_text_for_every_code() -> None:
     for code in CODES:
         entry, text = errors._REGISTRY[code], explain(code)
@@ -65,7 +73,7 @@ def test_explain_text_for_every_code() -> None:
         assert explain(code.lower()) == explain(f"EASYV2V_{code}") == text
     with pytest.raises(EasyV2VError, match=r"E501.*'E4044'.*did you mean E404") as raised:
         explain("E4044")
-    assert re.search(r"\bE101\b.*\bW110\b", raised.value.fix)
+    assert re.search(r"\bE101\b.*\bW111\b", raised.value.fix)
 
 
 def test_every_code_raised_in_the_package_is_registered() -> None:

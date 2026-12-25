@@ -94,7 +94,7 @@ def test_every_file_of_the_layout_exists() -> None:
     listed = set(re.findall(r"^\| `([\w/]+\.py)` \| \d+ \|", layout, re.M)) | {"oversight.py"}
     package = ROOT / "src" / "easyv2v"
     present = {str(path.relative_to(package)) for path in package.rglob("*.py")}
-    assert len(listed) == 80                               # "14,010 lines in 80 files"
+    assert len(listed) == 81                               # "14,120 lines in 81 files"
     assert listed <= present, f"missing: {sorted(listed - present)}"
     unlisted = {name for name in present - listed if not name.endswith("__init__.py")}
     assert not unlisted, f"not in the layout: {sorted(unlisted)}"

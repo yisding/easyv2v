@@ -53,6 +53,7 @@ class BrainTask:
     optional: bool = False                        # may be small talk: "nothing_to_do" is a fine answer
     deadline_s: float = 60.0
     first: bool = True                            # first task of this thread: render() includes the voice addendum
+    addendum: str | None = ""                     # that addendum: "" = the built-in text, None = none, else this text
     def render(self) -> str:
         """Labelled text, ready to send to any agent (5.10)."""
         return str(importlib.import_module("easyv2v.prompts.text").render_task(self))
@@ -134,6 +135,8 @@ class BrainInfo:
     ungated: tuple[str, ...] = ()                 # e.g. vendor-hosted tools
     shields_writes: bool = True                   # False: execution cannot go through gateway.run (tool control ABORT),
                                                   # so a write cancelled with its run is recorded "unknown"
+    notes: tuple[str, ...] = ()                   # startup warnings about this agent, each "W105: <message>"; the adapter
+                                                  # does not print them: the session and check() show each once
 
 
 class BrainThread(Protocol):
@@ -152,6 +155,8 @@ class Brain(Protocol):
     async def open(self, conversation_id: str) -> BrainThread: ...   # called while the call connects: warm up here
     # An adapter whose agent calls a live model sets a plain attribute `needs_live_model = True` on itself. It is
     # optional and read with getattr(brain, "needs_live_model", False): rehearse() raises E116 on it.
+    # A brain that runs ToolSpecs of its own (tool_loop) sets `tool_specs: tuple[ToolSpec, ...]`, read with
+    # getattr(brain, "tool_specs", ()): the session takes each spec's rule (effect, when) unless tool_rules= names it.
 
 
 REGISTERED: list[tuple[Callable[[object], bool], Callable[[Any], Brain]]] = []   # filled by register_brain; data only

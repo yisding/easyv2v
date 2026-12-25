@@ -103,6 +103,12 @@ def test_li_create_golden() -> None:
     assert event["store"] is False and event["input_mode"] == "silent"
 
 
+@pytest.mark.parametrize(("language", "sent"), [(None, "en-US"), ("en", "en-US"), ("de", "de"), ("pt-BR", "pt-BR")])
+def test_li_voice_language_follows_the_session(language: str | None, sent: str) -> None:
+    event = li.create_event(duplex_setup(voice="Fola", language=language))
+    assert event["generation_config"]["speech_config"] == [{"voice": "Fola", "language": sent}]
+
+
 def test_li_create_without_seed_voice_or_tools() -> None:
     event = li.create_event(duplex_setup(tools=(), thinking_level=None, extra={"generation_config": {"temperature": 0.1}}))
     assert event == {"event_type": "interaction.create", "model": "models/gemini-live-duplex-1", "store": False,
@@ -372,6 +378,41 @@ async def test_li_close_codes(code: int, kind: str, retry: str) -> None:
         server.sock.drop(code, "gone")
         last = await line.ended()
         assert (last.kind, last.retry) == (kind, retry) and "gone" in last.reason
+        assert last.resumable is (code != 1007)
+    await server.connector.aclose()
+
+
+@virtual
+async def test_li_sends_nothing_after_the_goodbye() -> None:
+    sent: list[str] = []
+
+    async def provider(sock: MemorySocket) -> None:        # never confirms the goodbye
+        await sock.recv()
+        await sock.send({"event_type": "interaction.created", "interaction_id": "int_1"})
+        while True:
+            sent.append((await sock.recv())["event_type"])
+
+    connector = MemoryConnector(provider)
+    link = await GeminiDuplex(api_key="test", connector=connector).connect(duplex_setup(), tap=no_tap, conn=1)
+    closing = asyncio.create_task(link.close(timeout_s=2.0))
+    await asyncio.sleep(0.1)
+    link.submit(p.ReplaceTools("op_1", (ASK,)))
+    link.push_audio(bytes(640))
+    with pytest.raises(EasyV2VError):                      # an op this wire does not have is still a mistake
+        link.submit(p.AppendFact("op_2", "x"))
+    await closing
+    assert sent == ["interaction.complete"]
+    await connector.aclose()
+
+
+@virtual
+async def test_li_1007_after_created_asks_for_a_new_interaction() -> None:
+    server = FakeLiveInteractionsServer()
+    async with calling(server) as line:
+        line.link.submit(p.ReplaceTools("op_1", (ASK,)))
+        await line.settle()
+        server.sock.drop(1007, "bad")
+        assert await line.ended() == p.Disconnected("transient", "bad", "now", last_op_id="op_1", resumable=False)
     await server.connector.aclose()
 
 

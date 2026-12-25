@@ -84,7 +84,7 @@ class Steering:
     def issue(self, directive: Directive) -> Receipt:
         """What every verb above calls. A problem that depends on the situation never raises: the receipt is REFUSED."""
         directive = self._with_lifetime(directive)
-        plan = _CLOSED if self.closed else self.plan(directive)
+        plan = _CLOSED if self.closed and directive.work_id is None else self.plan(directive)   # an owed answer passes
         runtime, now = self._session, self._session.now
         if not runtime.on_loop:
             return self._hand_over(directive, plan, now)
@@ -126,7 +126,7 @@ class Steering:
     def _hand_over(self, directive: Directive, plan: Plan, now: float) -> Receipt:
         """Off the loop's thread: make the receipt here, let the loop register it and offer the directive."""
         receipt = Receipt(self._session.new_id("r"), directive, plan, issued=now)
-        if not self.closed:
+        if plan is not _CLOSED:
             self._session.post(AppCommand(at=now, name="adopt_receipt", args={"receipt": receipt}))
         return receipt
 

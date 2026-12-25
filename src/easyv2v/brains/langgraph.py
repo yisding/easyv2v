@@ -8,12 +8,12 @@ import functools
 import inspect
 import threading
 import types
-import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from easyv2v.brains.openai_agents import (
+from easyv2v.brains._shared import (
     _approval,
     _check_memory,
     _first_line,
@@ -53,7 +53,6 @@ def LangGraph(graph: Any, *, input: Callable[[str], Any] | None = None, config: 
     # config: a RunnableConfig, or a function of the CallHandle that returns one.
     # question and resume: for interrupt() payloads of your own. question may also return a Question
     from langchain_core.runnables import Runnable
-    from langgraph.pregel import Pregel
 
     if not isinstance(graph, Runnable):
         raise error("E104", message=f"LangGraph() takes a compiled graph or a LangChain Runnable, not {type(graph).__name__}",
@@ -62,12 +61,9 @@ def LangGraph(graph: Any, *, input: Callable[[str], Any] | None = None, config: 
         raise error("E101", message="question= and resume= belong together: one reads your interrupt payload, the other "
                                     "builds the value the graph continues with", fix="pass both, or neither")
     _check_memory(memory, window)
-    is_graph = isinstance(graph, Pregel)
     if input is None and "messages" not in getattr(graph, "channels", ("messages",)):
         raise error("E104", message="this graph has no `messages` in its state, so it cannot be told the request as it is",
                     fix='say how: LangGraph(graph, input=lambda text: {"question": text})')
-    if is_graph and memory == "thread" and not _checkpointer(graph):
-        warnings.warn(str(error("W105")), UserWarning, stacklevel=2)
     return _LangGraphBrain(graph, input, config, question, resume, memory, window)
 
 
@@ -79,10 +75,14 @@ def _checkpointer(graph: Any) -> Any:
 class _LangGraphBrain:
     def __init__(self, graph: Any, input: Callable[[str], Any] | None, config: Any, question: Callable[[Any], Any] | None,
                  resume: Callable[[Reply], Any] | None, memory: Memory, window: int) -> None:
+        from langgraph.pregel import Pregel
+
         self.graph, self.input, self.config, self.question, self.resume = graph, input, config, question, resume
         self.saver = _checkpointer(graph)
         self.window = None if memory == "thread" and self.saver is not None else window
-        self._info = _describe(graph, "thread" if self.window is None else "window", asks=self.saver is not None)
+        info = _describe(graph, "thread" if self.window is None else "window", asks=self.saver is not None)
+        warn = memory == "thread" and self.saver is None and isinstance(graph, Pregel)
+        self._info = replace(info, notes=(f"W105: {error('W105').message}",)) if warn else info
         self.needs_live_model = _live(graph)
 
     @property

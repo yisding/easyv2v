@@ -286,6 +286,41 @@ def test_a_hum_while_the_voice_talks_waits_for_no_reply() -> None:
     assert call.report().latency.first_word == Stat(0, 0, None, None, None)
 
 
+def test_answer_told_records_reach_the_tasks(tmp_path: Path) -> None:
+    path = tmp_path / "s1.jsonl"
+    call = Script(path)
+    done: dict[str, Any] = {"status": TaskStatus.DONE, "answer": "Nine thirty."}
+    call.caller(0.0, 1.0)
+    call.task(1.5, "t1", **done, told=Told.SENT, offers=1)
+    call.voice(2.0, 3.0)
+    call.add(3.0, ev.AnswerTold(task_id="t1", told="heard", offers=2, answer_ms=1000.0))
+    call.voice(9.0, 10.0)                                  # t1 was told: nothing explains these 6 s
+    report = call.report()
+    [task] = report.tasks
+    assert task.told is Told.HEARD and task.offers == 2 and task.answer == "Nine thirty."
+    assert (report.handoffs.answers, report.handoffs.reoffered, report.handoffs.unheard) == (1, 1, 0)
+    assert report.latency.longest_unexplained_silence_s == pytest.approx(6.0)
+    # a later task_changed wins, but the second offer of the earlier revision still counts
+    call.task(11.0, "t1", revision=2, status=TaskStatus.RUNNING)
+    call.task(12.0, "t2", **done, told=Told.SENT, offers=1)
+    call.add(13.0, ev.AnswerTold(task_id="t2", told="gave_up", offers=1))
+    call.add(13.0, ev.AnswerTold(task_id="unknown", told="heard", offers=1))
+    report = call.report()
+    assert [(task.told, task.offers) for task in report.tasks] == [(Told.NOTHING, 0), (Told.GAVE_UP, 1)]
+    assert (report.handoffs.reoffered, report.handoffs.unheard, report.handoffs.gave_up) == (1, 1, 1)
+    call.journal.close()
+    assert report_from(read_journal(path)) == report
+
+
+def test_an_answer_told_is_no_task_for_a_repeated_request() -> None:
+    call = Script()
+    call.task(0.0, status=TaskStatus.DONE, answer="Yes.", told=Told.SENT)
+    call.caller(5.0, 6.0, "Cancel my appointment on Friday")
+    call.add(7.0, ev.AnswerTold(task_id="t1", told="heard", offers=1))
+    call.caller(8.0, 9.0, "I said cancel the appointment on Friday")
+    assert call.report().handoffs.recovery_missed == 1
+
+
 def test_delegated_share_and_steers() -> None:
     call = Script()
     for turn in range(4):

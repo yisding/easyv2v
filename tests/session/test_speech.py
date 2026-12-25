@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from easyv2v.audio.formats import Clip
 from easyv2v.events import (
     AssistantSaid,
     BargeIn,
@@ -492,6 +493,56 @@ async def test_say_text_is_synthesised_first() -> None:
         receipt = call.session.steer.say("one moment please")
         await asyncio.sleep(1.0)
         assert receipt.state is ReceiptState.REFUSED and "no audio today" in receipt.why
+
+
+async def test_a_clip_without_audio_is_synthesised_and_keeps_its_name() -> None:
+    line = Clip("Your code is 4 1 7.")
+    async with calling(LIVE, speaker=speaker) as call:
+        receipt = call.session.steer.say(line)
+        await asyncio.sleep(5.0)
+        assert receipt.proven and call.played == line.text and call.session.view.heard(line.id)
+    async with calling(LIVE) as call:
+        receipt = call.session.steer.issue(Say(line))
+        assert receipt.state is ReceiptState.REFUSED and "E404" in receipt.why
+    assert call.played == ""
+
+
+async def test_correct_with_a_clip_that_has_to_be_made_first() -> None:
+    line = Clip("we close at four")
+
+    async def slow(text: str) -> Clip:
+        await asyncio.sleep(1.0)
+        if fails:
+            raise OSError("no audio today")
+        return await speaker(text)
+    for row, fails in ((LIVE, False), (LIVE, True), (DUPLEX, False), (TURNS, False), (TURNS, True)):
+        async with calling(row, speaker=slow) as call:
+            call.voice.say(LONG)
+            await asyncio.sleep(1.5)
+            receipt = call.session.steer.correct("We close at four.", clip=line)
+            heard = call.played
+            call.voice.shut_up(at_once=True)
+            await asyncio.sleep(0.5)
+            call.voice.say("so as I said")                             # a new onset does not get in before the correction
+            await asyncio.sleep(0.4)
+            assert call.played == heard and call.core.parts.player.gate.state() == "closed"
+            await asyncio.sleep(4.0)
+            assert receipt.proven is not fails and call.played.endswith("we close at four") is not fails
+            call.voice.say("anything else today")
+            await asyncio.sleep(3.0)
+            assert call.played.endswith("anything else today") and not codes(call)
+
+
+async def test_a_lost_link_ends_the_generation_that_was_open() -> None:
+    async with calling(BIDI) as call:
+        call.voice.say("one two three four five six seven eight", end=False)
+        await asyncio.sleep(0.3)
+        assert call.core.parts.player.producing
+        call.link.drop()
+        await asyncio.sleep(3.0)
+        floor = call.core.floor()
+        assert not floor.voice_audible and not floor.model_speaking and not call.core.parts.player.producing
+        assert call.played == "one two three four five six seven eight"    # what had arrived still plays
 
 
 async def test_clip_enforced_only_on_confirmed_report() -> None:

@@ -23,7 +23,7 @@ pytestmark = pytest.mark.usefixtures("simple_text", "simple_wrappers")
 @pytest.fixture(autouse=True)
 def _nothing_is_slow(monkeypatch: pytest.MonkeyPatch) -> None:
     """A busy test machine must not get a function taken off the loop."""
-    monkeypatch.setattr(_clock, "wall", lambda: 1_000.0)
+    monkeypatch.setattr(_clock, "perf", lambda: 1_000.0)
 
 
 def yes(view: ConversationView) -> bool:
@@ -223,7 +223,7 @@ def test_guidance_must_fit_one_message() -> None:
 @pytest.mark.virtual_time
 async def test_slow_guard_is_evaluated_one_step_late(monkeypatch: pytest.MonkeyPatch) -> None:
     wall = [1_000.0]
-    monkeypatch.setattr(_clock, "wall", lambda: wall[0])
+    monkeypatch.setattr(_clock, "perf", lambda: wall[0])
     problems: list[str] = []
 
     def slow(view: ConversationView) -> bool:

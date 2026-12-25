@@ -259,6 +259,7 @@ class Core:
         self._timed_for: float | None = None                         # the last voiced frame whose reply has been timed
         self._fresh: set[str] = set()                                # tasks whose answer waits for the caller's new words
         self._silent_from: float | None = None
+        self._silent_on = {"agent": False, "voice": False, "explained": False}       # what this silence has been waiting for
         self._heard_since_caller = False
         self._quiet_from: float | None = None
         # the rest
@@ -406,8 +407,11 @@ class Core:
             sent = self.link.submit(op)
         if not sent:
             self.journal("unsent", {"op": type(op).__name__, "op_id": op.op_id})
-        elif isinstance(op, _ANSWERS) and self.parts.row.capabilities.reports_idle:
-            self.parts.floor.model_idle(False, self.now)             # it will generate now
+        elif isinstance(op, _ANSWERS):
+            for answer in op.answers if isinstance(op, p.AnswerWorkBatch) else (op,):
+                self.parts.floor.work_answered(answer.work_id, self.now)
+            if self.parts.row.capabilities.reports_idle:
+                self.parts.floor.model_idle(False, self.now)         # it will generate now
         return sent
 
     def emit(self, event: Event) -> None:
@@ -464,14 +468,7 @@ class Core:
         return _Handle(self, tool_call)
 
     def issue(self, directive: Directive) -> Receipt:
-        steering = self.parts.steering
-        if not (self.closing and self.host.on_loop and directive.work_id is not None):
-            return steering.issue(directive)
-        steering.closed = False                                      # a hand-off is owed its answer until the link closes
-        try:
-            return steering.issue(directive)
-        finally:
-            steering.closed = True
+        return self.parts.steering.issue(directive)
 
     def play_clip(self, clip: Clip, owner: str) -> Receipt:
         return self.issue(Say(clip, key=owner, source="runtime"))
@@ -647,6 +644,7 @@ class Core:
                 self._timer(item, now)
             case ports.LinkChanged():
                 self.link.on_link_changed(item)
+                self._end_generation(now)
                 self.speech.on_link(item.up, now)
                 self.call.on_link(item.up, now)
             case ports.AppCommand():
@@ -711,10 +709,7 @@ class Core:
         elif isinstance(ev, p.Transcript):
             self._assistant_text(ev, now) if ev.who == "assistant" else self._caller_text(ev, now)
         elif isinstance(ev, p.GenerationEnded):
-            edge = parts.player.on_generation_ended(ev, now)
-            self.speech.on_generation_ended(ev, now)
-            if edge is Edge.OFFSET or ev.reason == "interrupted":
-                self._final_check(now)
+            self._generation_ended(ev, now)
         elif isinstance(ev, p.ModelIdle):
             parts.floor.model_idle(ev.idle, now)
         elif isinstance(ev, p.WorkCall):
@@ -731,6 +726,19 @@ class Core:
             else:
                 self.emit(ProviderNotice(code=ev.code, message=ev.message))
         self.link.on_event(ev, now)
+
+    def _generation_ended(self, ev: p.GenerationEnded, now: float) -> None:
+        edge = self.parts.player.on_generation_ended(ev, now)
+        self.speech.on_generation_ended(ev, now)
+        if edge is Edge.OFFSET or ev.reason == "interrupted":
+            self._final_check(now)
+
+    def _end_generation(self, now: float) -> None:
+        """The link that was sending is gone, so nobody else will end its open generation. What arrived still plays."""
+        player = self.parts.player
+        utterance = self.utterances.get(player.segment)
+        if player.producing and utterance is not None and utterance.generation is not None:
+            self._generation_ended(p.GenerationEnded(utterance.generation, "complete"), now)
 
     def _audio(self, ev: p.AudioOut, now: float) -> None:
         parts = self.parts
@@ -764,8 +772,7 @@ class Core:
 
     def _assistant_text(self, ev: p.Transcript, now: float) -> None:
         parts, player = self.parts, self.parts.player
-        utterance = self._utterance_of(ev, now)
-        player.on_transcript(ev, now)
+        utterance = self._utterance_of(ev, player.on_transcript(ev, now), now)
         parts.floor.voice_text(now, start_ms=ev.start_ms)
         _add(utterance.pieces, ev)
         self.speech.on_assistant_text(now)
@@ -777,13 +784,12 @@ class Core:
         self.emit(AssistantText(delta=ev.text, segment=utterance.segment))
         self._check(utterance, ev.text, False, now)
 
-    def _utterance_of(self, ev: p.Transcript, now: float) -> Utterance:
-        """By generation where the provider names one; else the newest."""
+    def _utterance_of(self, ev: p.Transcript, segment: int, now: float) -> Utterance:
+        """By generation where the provider names one; else the segment that the player has put the piece in."""
         if ev.generation is not None:
             for utterance in reversed(self.utterances.values()):
                 if utterance.generation == ev.generation:
                     return utterance
-        segment = self.parts.player.segment
         return self.utterances.setdefault(segment, Utterance(segment, now, ev.generation))
 
     def _check(self, utterance: Utterance, new: str, final: bool, now: float) -> None:
@@ -897,6 +903,7 @@ class Core:
         text = words.strip_tag(ev.text, self.tag)
         if not text.strip():
             return
+        parts.player.on_transcript(ev, now)                          # words over the voice lower what is sure to be heard
         started = now
         if self._voice_began is not None and not self._voice_used:
             started, self._voice_used = self._voice_began, True      # the sound came before its transcript
@@ -1311,6 +1318,8 @@ class Core:
         utterance = self.utterances.setdefault(segment, Utterance(segment, now))
         utterance.played_at = now
         self._heard_since_caller = True
+        self.parts.floor.voice_played(segment, now)
+        self._floor = self.parts.floor.state(now)
         in_force = tuple(name for name, receipt in self._lasting.items() if receipt.in_force)
         self.emit(AssistantStarted(segment=segment, in_force=in_force))
         self._judge(self.parts.verifier.utterance(segment, self.parts.player.heard(segment), utterance.began, False, now), now)
@@ -1384,16 +1393,19 @@ class Core:
         self._tell_floor(now)
 
     def _watch_silence(self, now: float) -> None:
-        floor = self.floor()
+        floor, on = self.floor(), self._silent_on
         if not floor.voice_audible and not floor.caller_talking:
             if self._silent_from is None:
                 self._silent_from = now
+                on.update(agent=False, voice=False)
+            on["agent"] |= floor.work_open                           # by the time it ends, the work usually has too
+            on["voice"] |= floor.turn == "undecided" or (floor.turn == "committed" and not self._heard_since_caller)
+            on["explained"] = self._heard_since_caller
         elif self._silent_from is not None:
             seconds, self._silent_from = now - self._silent_from, None
             if seconds >= _DEAD_AIR_S:
-                waiting_on = "agent" if floor.work_open else "voice" if floor.turn in ("undecided", "committed") else "caller"
-                self.emit(DeadAir(seconds=seconds, waiting_on=waiting_on,
-                                  explained=floor.work_open and self._heard_since_caller))
+                self.emit(DeadAir(seconds=seconds, waiting_on=next((who for who in ("agent", "voice") if on[who]), "caller"),
+                                  explained=on["agent"] and on["explained"]))
 
     # ---- after every input (6.1) ----
     def _after(self, now: float) -> None:

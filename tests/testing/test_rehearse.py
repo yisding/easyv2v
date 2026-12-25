@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from easyv2v.audio.formats import AudioFormat
+from easyv2v.brains import detect, protocol as brains
 from easyv2v.brains.protocol import Answer
 from easyv2v.errors import EasyV2VError
 from easyv2v.events import AssistantStarted, CallerSaid, Event, SessionStarted, ToolDenied, ToolFinished, ToolRequested
@@ -80,7 +81,7 @@ class FakeSession:
 class App:
     """A VoiceApp as far as rehearse() uses it."""
     def __init__(self, agent: object | None = None, model: Any = LIVE, session: type[Any] | None = None, **options: Any) -> None:
-        self.model, self.agent, self.options = model, agent, options
+        self.model, self.agent, self._options = model, agent, {"journal": False, **options}
         self.made: list[Any] = []
         self._session = session
 
@@ -88,8 +89,8 @@ class App:
         if self._session is None:
             made: Any = FakeSession(self.model, transport, {**overrides, "agent": self.agent})
         else:
-            made = self._session(model=self.model, agent=self.agent, transport=transport, journal=False,
-                                 **{**self.options, **overrides})
+            made = self._session(model=self.model, agent=self.agent, transport=transport,
+                                 **{**self._options, **overrides})
         self.made.append(made)
         return made
 
@@ -175,6 +176,12 @@ class LiveBrain(ScriptedBrain):
     needs_live_model = True
 
 
+class FrameworkAgent:
+    """No Brain and not callable: only a registered adapter can make something of it."""
+    def __init__(self, *, live: bool) -> None:
+        self.live = live
+
+
 def test_rehearse_refuses_live_framework_agent() -> None:
     with pytest.raises(EasyV2VError) as caught:
         _rehearse(App(agent=LiveBrain(Answer("x"))))
@@ -185,6 +192,23 @@ def test_rehearse_refuses_live_framework_agent() -> None:
     with pytest.raises(EasyV2VError) as caught:              # a live model is as wrong when it comes through `agent=`
         _rehearse(App(), agent=LiveBrain(Answer("x")))
     assert caught.value.code == "EASYV2V_E116"
+
+
+def test_rehearse_refuses_a_live_agent_behind_a_registered_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(brains, "REGISTERED", registered := list(brains.REGISTERED))
+    monkeypatch.setattr(detect, "REGISTERED", registered)
+    brains.register_brain(lambda agent: isinstance(agent, FrameworkAgent),
+                          lambda agent: (LiveBrain if agent.live else ScriptedBrain)(Answer("Friday is free.")))
+    live, offline = FrameworkAgent(live=True), FrameworkAgent(live=False)
+    for app, options in ((App(agent=live), {}), (App(), {"agent": live}), (App(agent=offline), {"agent": live})):
+        with pytest.raises(EasyV2VError) as caught:
+            _rehearse(app, **options)
+        assert caught.value.code == "EASYV2V_E116"
+    _rehearse(App(agent=offline))
+    app = App(agent=live)
+    with _rehearse(app, agent=offline) as call:
+        call.run_for(0.1)
+    assert app.made[0].options["agent"] is offline
 
 
 def test_wire_records_are_on_while_the_session_is_made(monkeypatch: pytest.MonkeyPatch) -> None:

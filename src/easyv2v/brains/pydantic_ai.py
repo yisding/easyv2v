@@ -6,7 +6,7 @@ import sys
 from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any
 
-from easyv2v.brains.openai_agents import (
+from easyv2v.brains._shared import (
     _approval,
     _check_memory,
     _first_line,

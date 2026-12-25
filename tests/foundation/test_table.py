@@ -354,6 +354,15 @@ def test_resolve_steps() -> None:
     assert live[LIVE].eagerness == "low" and live[LIVE].end_silence_ms is None and live[LIVE].ack_delay_ms is None
     assert live[LIVE_AZURE].eagerness is None
     assert resolve(StubModel(DUPLEX), profile=BALANCED, transport=MEMORY).setup(instructions="Hi.").thinking_level == "low"
+    # the keys an adapter cannot read from its shipped row once they are overridden travel in the setup too
+    bidi = setups["normal"]
+    assert (bidi.vad_prefix_ms, bidi.vad_sensitivity, bidi.repair_tool_names, bidi.language) == (100, ("HIGH", "HIGH"), True, None)
+    tuned = resolve(model, profile=BALANCED, transport=MEMORY, overrides={
+        "vad_prefix_ms": 300, "vad_sensitivity": ("LOW", "HIGH"), "repair_tool_names": False}).setup(
+            instructions="Hi.", language="de")
+    assert (tuned.vad_prefix_ms, tuned.vad_sensitivity, tuned.repair_tool_names, tuned.language) == (300, ("LOW", "HIGH"), False, "de")
+    assert tuned.digest() != bidi.digest()
+    assert (live[LIVE].vad_prefix_ms, live[LIVE].vad_sensitivity, live[LIVE].repair_tool_names) == (None, None, False)
 
 
 def test_names_resolve_and_register(monkeypatch: pytest.MonkeyPatch) -> None:

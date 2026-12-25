@@ -11,7 +11,7 @@ type = layers
 layers =
     easyv2v.app : easyv2v.cli : easyv2v.testing
     easyv2v.session.core : easyv2v.session.session : easyv2v.session.speech : easyv2v.session.call : easyv2v.session.link : easyv2v.session.uplink : easyv2v.session.lifecycle
-    easyv2v.brains.detect : easyv2v.brains.langgraph : easyv2v.brains.openai_agents : easyv2v.brains.plain : easyv2v.brains.pydantic_ai : easyv2v.bridge : easyv2v.journal : easyv2v.models.gemini_bidi : easyv2v.models.gemini_bidi_wire : easyv2v.models.gemini_li : easyv2v.models.gpt_live : easyv2v.models.gpt_live_wire : easyv2v.oversight : easyv2v.playback : easyv2v.prompts.text : easyv2v.prompts.voice : easyv2v.steering.api : easyv2v.steering.delivery : easyv2v.steering.floor : easyv2v.steering.planner : easyv2v.steering.receipts : easyv2v.steering.stages : easyv2v.steering.store : easyv2v.steering.verify : easyv2v.transports.browser : easyv2v.transports.local : easyv2v.transports.memory : easyv2v.transports.server : easyv2v.transports.twilio
+    easyv2v.brains._shared : easyv2v.brains.detect : easyv2v.brains.langgraph : easyv2v.brains.openai_agents : easyv2v.brains.plain : easyv2v.brains.pydantic_ai : easyv2v.bridge : easyv2v.journal : easyv2v.models.gemini_bidi : easyv2v.models.gemini_bidi_wire : easyv2v.models.gemini_li : easyv2v.models.gpt_live : easyv2v.models.gpt_live_wire : easyv2v.oversight : easyv2v.playback : easyv2v.prompts.text : easyv2v.prompts.voice : easyv2v.steering.api : easyv2v.steering.delivery : easyv2v.steering.floor : easyv2v.steering.planner : easyv2v.steering.receipts : easyv2v.steering.stages : easyv2v.steering.store : easyv2v.steering.verify : easyv2v.transports.browser : easyv2v.transports.local : easyv2v.transports.memory : easyv2v.transports.server : easyv2v.transports.twilio
     easyv2v.models.table : easyv2v.models.socket
     easyv2v.session.ports
     easyv2v.events
@@ -208,6 +208,7 @@ forbidden_modules =
     easyv2v.brains.openai_agents
     easyv2v.brains.pydantic_ai
     easyv2v.brains.langgraph
+    easyv2v.brains._shared
 
 [importlinter:contract:adapter-transports]
 name = L3: transports adapters import L0-L2 and their own package only
@@ -244,6 +245,7 @@ forbidden_modules =
     easyv2v.brains.openai_agents
     easyv2v.brains.pydantic_ai
     easyv2v.brains.langgraph
+    easyv2v.brains._shared
 
 [importlinter:contract:adapter-brains]
 name = L3: brains adapters import L0-L2 and their own package only
@@ -255,6 +257,7 @@ source_modules =
     easyv2v.brains.openai_agents
     easyv2v.brains.pydantic_ai
     easyv2v.brains.langgraph
+    easyv2v.brains._shared
 forbidden_modules =
     easyv2v.playback
     easyv2v.steering.planner
@@ -338,6 +341,7 @@ forbidden_modules =
     easyv2v.brains.openai_agents
     easyv2v.brains.pydantic_ai
     easyv2v.brains.langgraph
+    easyv2v.brains._shared
 
 [importlinter:contract:testing]
 name = Only cli/demo.py imports easyv2v.testing
@@ -384,6 +388,7 @@ source_modules =
     easyv2v.brains.openai_agents
     easyv2v.brains.pydantic_ai
     easyv2v.brains.langgraph
+    easyv2v.brains._shared
     easyv2v.models.table
     easyv2v.models.socket
     easyv2v.session.ports

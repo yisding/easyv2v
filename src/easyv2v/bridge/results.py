@@ -21,7 +21,7 @@ from easyv2v.steering.directives import (
     any_speech,
     conveys,
 )
-from easyv2v.steering.receipts import Receipt, ReceiptState
+from easyv2v.steering.receipts import Receipt, ReceiptState, Route
 from easyv2v.types import Strength, TaskStatus, Told
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ class _Offer:
     turns: int = 0                                         # caller turns since the answer was ready
     conn: int = 0                                          # the link the model last got this text on
     by_ear: float | None = None                            # sent in a batch, which has no receipt: wait for speech
-    silent_since: bool = False                             # ... that began after the batch
+    quiet_at: float | None = None                          # ... that was played after this, when the voice was last not audible
 
 
 @dataclass(slots=True, eq=False)
@@ -213,7 +213,7 @@ class Results:
         elif state is ReceiptState.REFUSED and not offer.rerouted and (
                 receipt.directive.work_id is not None or isinstance(receipt.directive, Say)):
             if receipt.directive.work_id is not None:
-                self._ledger.mark_answered(receipt.directive.work_id)
+                self._close_refused(receipt.directive.work_id, receipt)
             offer.rerouted = True                          # nothing reached the model: not an offer
             self._offer(offer, bound=False)
         elif state in _UNHEARD or (state is ReceiptState.CANCELLED and isinstance(receipt.directive, Say)):
@@ -224,6 +224,13 @@ class Results:
             self._report(offer, Told.SENT, None)
         else:
             self._give_up(offer)
+
+    def _close_refused(self, work_id: str, receipt: Receipt) -> None:
+        """The provider refused the id: it is gone there. Our own planner refused the line: the id is still owed its close."""
+        if receipt.plan.route is Route.REFUSED:
+            self.close_silently(work_id, wrap.REVISED, self._runtime.now)
+        else:
+            self._ledger.mark_answered(work_id)
 
     def _unheard(self, offer: _Offer, *, lost: bool = False) -> None:
         """The single re-offer. It names the answer the model already has, unless this link never had it (it was lost, or
@@ -368,7 +375,7 @@ class Results:
 
     def _by_ear(self, offer: _Offer, work_id: str, *, is_error: bool = False) -> AnswerWork:
         offer.by_ear, offer.conn = self._runtime.now, self._runtime.conn
-        offer.silent_since = not self._runtime.floor().voice_audible
+        offer.quiet_at = None if self._runtime.floor().voice_audible else offer.by_ear
         offer.offers += 1
         self._ledger.set_told(offer.task_id, Told.SENT, offered=True)
         return AnswerWork(self._runtime.new_id("op_"), work_id, offer.text, is_error=is_error, name=self._names.get(work_id))
@@ -377,12 +384,13 @@ class Results:
         for offer in [item for item in self._offers if item.by_ear is not None]:
             assert offer.by_ear is not None
             if not floor.voice_audible:
-                offer.silent_since = True
+                offer.quiet_at = now
                 if now - offer.by_ear >= self._row.behaviour.spoken_window_s.value:
                     offer.by_ear = None
                     self._unheard(offer)
-            elif offer.silent_since and floor.gate == "open":
-                self._heard(offer, now)
+            elif (floor.gate == "open" and offer.quiet_at is not None and floor.voice_heard_at is not None
+                  and floor.voice_heard_at >= offer.quiet_at):       # audible alone may mean "about to be played"
+                self._heard(offer, floor.voice_heard_at)
 
     def _receipt_work(self, work_id: str, status: Literal["working", "needs_confirmation"], question: str = "") -> AnswerWork:
         text = json.dumps(dict(wrap.receipt_object(status, question)), ensure_ascii=False)
@@ -517,8 +525,11 @@ class Results:
         """One more offer on the unprompted channel when an update was not heard: accepted is not spoken."""
         bound_refused = receipt.state is ReceiptState.REFUSED and receipt.directive.work_id is not None
         if status.closes is not None and (receipt.state in _LEFT or bound_refused):
-            self._ledger.mark_answered(status.closes)
-            status.closes = None
+            closes, status.closes = status.closes, None
+            if bound_refused:
+                self._close_refused(closes, receipt)
+            else:
+                self._ledger.mark_answered(closes)
         if not receipt.settled:
             return
         record = self._ledger.get(status.task_id)

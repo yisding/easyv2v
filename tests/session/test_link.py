@@ -15,11 +15,11 @@ from easyv2v.errors import EasyV2VError, error
 from easyv2v.models import protocol as p
 from easyv2v.models.table import Resolved
 from easyv2v.prompts import text as wrappers
-from easyv2v.session.link import NO_GREETING, RETRY_S, LinkSupervisor
+from easyv2v.session.link import LINE_DROPPED, NO_GREETING, RETRY_S, LinkSupervisor
 from easyv2v.session.ports import FromModel, Input, LinkChanged, Parts, TimerFired
 from easyv2v.steering.directives import AnswerLine, Directive, Guide, IdleLine, Note, ReofferLine, Say, StateCard, Tell
 from easyv2v.steering.receipts import Evidence, EvidenceKind, Receipt, ReceiptBook, ReceiptState
-from easyv2v.steering.store import DesiredState
+from easyv2v.steering.store import DesiredState, card_tag
 from easyv2v.text import estimate_tokens
 from easyv2v.types import Floor
 from tests.support.build import (
@@ -212,7 +212,7 @@ async def test_no_audio_reaches_a_link_before_its_start_and_a_gap_is_not_replaye
         await asyncio.sleep(1.0)
         rig.link.push_audio(b"two")
         assert [link.audio for link in rig.model.links] == [[b"one"], [b"two"]]
-        assert "line dropped" in rig.provider.setup.instructions
+        assert LINE_DROPPED in rig.provider.setup.seed[-1].text
         [lost], [restored] = rig.runtime.emitted(ev.LinkLost), rig.runtime.emitted(ev.LinkRestored)
         assert lost.reason == "lost" and restored.gap_ms == pytest.approx(750, abs=1)
 
@@ -234,7 +234,7 @@ async def test_planned_rollover_starts_at_switch_point_and_fences_standby() -> N
         await asyncio.sleep(0.1)
         second = rig.provider
         assert second is not first and rig.link.conn == first.conn
-        assert "line dropped" not in second.setup.instructions and NO_GREETING in second.setup.instructions
+        assert LINE_DROPPED not in second.setup.seed[-1].text and second.setup.seed[-1].text.endswith(NO_GREETING)
         # while it waits it is not the session
         second.feed(VOICED, p.WorkCall("w9", "handoff", None, {}, None))
         rig.link.push_audio(b"caller")
@@ -397,7 +397,7 @@ async def test_catch_up_fact_after_switch_and_resume() -> None:
         rig.provider.feed(p.GoingAway(80.0, "expires"))
         await asyncio.sleep(0.2)
         assert rig.link.conn == 2
-        assert [turn.text for turn in rig.provider.setup.seed] == ["I need a visit", "Which day?"]
+        assert [turn.text for turn in rig.provider.setup.seed[:-1]] == ["I need a visit", "Which day?"]
         [fact] = facts(rig.provider)
         assert "On Thursday" in fact and "Fine." in fact and "Which day?" not in fact
         assert not rig.runtime.issued                      # nothing but the conversation moved: no state card
@@ -445,6 +445,20 @@ async def test_resume_token_none_keeps_last() -> None:
         await asyncio.sleep(0.05)
         assert rig.link.up and not rig.fatal
         assert rig.provider.setup.resume_token is None and rig.restored() == ["resume", "reseed"]
+
+
+async def test_a_session_that_cannot_be_resumed_is_replaced_by_a_new_one() -> None:
+    for resumable in (True, False):
+        async with Rig(DUPLEX) as rig:
+            rig.provider.feed(p.ResumeToken("r1"))
+            await asyncio.sleep(0.05)
+            rig.desired = replace(rig.desired, heard=(caller("On Thursday", 1.0),))
+            rig.provider.feed(p.Disconnected("transient", "1007", "now", resumable=resumable))
+            await asyncio.sleep(0.1)
+            setup = rig.provider.setup
+            assert setup.resume_token == ("r1" if resumable else None)
+            assert [turn.text for turn in setup.seed] == ["On Thursday"]
+            assert rig.restored() == ["resume" if resumable else "reseed"]
 
 
 async def test_same_id_is_joined_again_for_a_minute_and_not_after_two_failures() -> None:
@@ -517,6 +531,44 @@ async def test_seed_form_note_and_turn_limits_from_row() -> None:
         assert "three" in rig.provider.setup.instructions and "two" in rig.provider.setup.instructions
     async with Rig(BIDI) as rig:
         assert rig.provider.setup.seed == ()
+
+
+async def test_a_later_seed_ends_in_the_state_where_the_row_has_an_app_role() -> None:
+    heard = tuple(caller(f"turn {index}", index) for index in range(200))
+    async with Rig(desired=replace(EMPTY, heard=heard)) as rig:
+        first = rig.provider.setup
+        assert len(first.seed) == 128 and first.seed[-1].text == "turn 199"           # nothing is added yet
+        rig.provider.drop()
+        await asyncio.sleep(0.1)
+        setup = rig.provider.setup
+        assert setup.seed[-1] == p.SeedTurn(
+            "app", f"{card_tag(rig.runtime.tag)}CARD booking 0 {LINE_DROPPED} {NO_GREETING}")
+        assert len(setup.seed) == 128 and setup.seed[-2].text == "turn 199"
+        assert setup.instructions == first.instructions and NO_GREETING not in setup.instructions
+    # the message counts towards the token limit: an oversize seed would be refused
+    async with Rig(desired=replace(EMPTY, heard=heard), capabilities={"seed_max_tokens": 300}) as rig:
+        rig.provider.drop()
+        await asyncio.sleep(0.1)
+        seed = rig.provider.setup.seed
+        assert len(seed) > 1 and seed[-1].role == "app" and sum(estimate_tokens(turn.text) for turn in seed) <= 300
+    for name in (BIDI, DUPLEX):                            # no app role: the instructions carry it
+        async with Rig(name, desired=replace(EMPTY, heard=heard)) as rig:
+            rig.provider.drop()
+            await asyncio.sleep(0.1)
+            setup = rig.provider.setup
+            assert setup.instructions.endswith(f"\n\nCARD booking 0\n\n{LINE_DROPPED}\n\n{NO_GREETING}")
+            assert all(turn.role != "app" and "CARD" not in turn.text for turn in setup.seed)
+
+
+async def test_every_session_is_set_up_in_the_language_of_the_call() -> None:
+    digests: dict[str | None, list[str]] = {}
+    for language in ("en", "de", None):
+        async with Rig(desired=replace(EMPTY, language=language)) as rig:
+            rig.provider.drop()
+            await asyncio.sleep(0.1)
+            assert [link.setup.language for link in rig.model.links] == [language, language]
+            digests[language] = [data["digest"] for data in rig.runtime.journaled("setup")]
+    assert digests["en"][0] != digests["de"][0] and digests["en"][1] != digests["de"][1]
 
 
 async def test_only_the_first_session_may_greet() -> None:

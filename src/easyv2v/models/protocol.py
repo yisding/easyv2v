@@ -47,6 +47,10 @@ class SessionSetup:
     manual_turns: bool = False
     resume_token: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)    # raw provider options, merged last and journaled
+    vad_prefix_ms: int | None = None             # the next four are filled by Resolved.setup() from the resolved row
+    vad_sensitivity: tuple[str, str] | None = None    # (start, end); None = do not send the field
+    repair_tool_names: bool = False
+    language: str | None = None                  # the session's language code ("en", "de"); None = the provider's default
     def digest(self) -> str:
         """sha256 of the canonical JSON; two calls with one digest ran one config."""
         text = json.dumps(_plain(self), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -199,7 +203,7 @@ class GoingAway:
 
 @dataclass(frozen=True, slots=True)
 class ResumeToken:
-    token: str | None
+    token: str | None                            # None: this moment cannot be resumed; the last handle stays valid
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +223,7 @@ class Disconnected:
     retry: Literal["now", "backoff", "never"]
     usage_confirmed: bool = False
     last_op_id: str | None = None                # the op written last before a protocol-error close (1007): never resent
+    resumable: bool = True                       # False: forget the resume token; the next connection is a new session
 
 
 ModelEvent = (AudioOut | GenerationEnded | ModelIdle | Transcript | WorkCall | WorkWithdrawn | OpAcked | OpRejected

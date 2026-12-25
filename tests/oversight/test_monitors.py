@@ -25,7 +25,7 @@ VIEW = make_view()
 @pytest.fixture(autouse=True)
 def _nothing_is_slow(monkeypatch: pytest.MonkeyPatch) -> None:
     """A busy test machine must not get a function taken off the loop."""
-    monkeypatch.setattr(_clock, "wall", lambda: 1_000.0)
+    monkeypatch.setattr(_clock, "perf", lambda: 1_000.0)
 
 
 def speech(text: str, *, segment: int = 1, final: bool = False, stage: str | None = None) -> Speech:
@@ -142,7 +142,7 @@ async def test_monitor_final_fragment_always_checked() -> None:
 @pytest.mark.virtual_time
 async def test_slow_inline_check_is_demoted(monkeypatch: pytest.MonkeyPatch) -> None:
     wall = [0.0]
-    monkeypatch.setattr(_clock, "wall", lambda: wall[0])
+    monkeypatch.setattr(_clock, "perf", lambda: wall[0])
 
     def check(said: Speech) -> Block | None:
         wall[0] += 0.030

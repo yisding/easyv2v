@@ -494,8 +494,8 @@ async def duplex_actions(ctx: ProbeContext) -> ProbeResult:
 
 
 async def end_silence(ctx: ProbeContext) -> ProbeResult:
-    async def one(ms: int) -> Sample:
-        async with calling(ctx, behaviour={"end_silence_ms": {"brisk": ms, "normal": ms, "patient": ms}}) as call:
+    async def one(ms: int, **vad: Any) -> Sample:
+        async with calling(ctx, behaviour={"end_silence_ms": {"brisk": ms, "normal": ms, "patient": ms}, **vad}) as call:
             paused = await call.say("I would like to come in on")
             await asyncio.sleep(0.7)
             await call.say("Friday, or if that is full")
@@ -504,22 +504,25 @@ async def end_silence(ctx: ProbeContext) -> ProbeResult:
             first = await call.first(AssistantStarted, ended, 8.0)
             return {"cut_in": any(at < ended for at in call.times(AssistantStarted, paused)), "first": first}
 
-    s = await study(ctx, {f"{ms} ms": (20, lambda ms=ms: one(ms)) for ms in (500, 800, 1_200)})
+    silences, prefix, low = ("500 ms", "800 ms", "1200 ms"), "800 ms, prefix 300 ms", "800 ms, sensitivity LOW"
+    s = await study(ctx, {**{arm: (20, lambda ms=ms: one(ms)) for arm, ms in zip(silences, (500, 800, 1_200), strict=True)},
+                          prefix: (20, lambda: one(800, vad_prefix_ms=300)),
+                          low: (20, lambda: one(800, vad_sensitivity=("LOW", "LOW")))})
     short, usual = s.count("cut_in", "500 ms"), s.count("cut_in", "800 ms")
-    row = GeminiLive().row().behaviour
 
-    def fixed(value: object) -> str:
-        return f"not varied: {value} in every arm; with it, cut in at 800 ms {usual}"
+    def shown(*arms: str) -> str:
+        return "; ".join(f"{arm}: cut in {s.count('cut_in', arm)}, first word {s.times('first', arm)}" for arm in arms)
 
-    return s.result({"end_silence_ms": "; ".join(f"{arm}: cut in {s.count('cut_in', arm)}, first word {s.times('first', arm)}"
-                                                 for arm in s.samples),
-                     "vad_prefix_ms": fixed(row.vad_prefix_ms.value), "vad_sensitivity": fixed(row.vad_sensitivity.value)},
+    def better(arm: str, to: str) -> str:
+        """The shipped value stays unless the other one clearly cuts in less often."""
+        other = s.count("cut_in", arm)
+        return s.verdict(usual.beats(other), to, unsure=usual.rate > other.rate)
+
+    return s.result({"end_silence_ms": shown(*silences), "vad_prefix_ms": shown("800 ms", prefix),
+                     "vad_sensitivity": shown("800 ms", low)},
                     {"end_silence_ms": s.verdict(short.hits == 0, "500"),
-                     "vad_prefix_ms": s.verdict(False, "", unsure=usual.hits > 0),
-                     "vad_sensitivity": s.verdict(False, "", unsure=usual.hits > 0)},
-                    "the cost of the relay against a client-direct connection is not measured: a session is always a relay",
-                    "vad_prefix_ms and vad_sensitivity keep their shipped values: an override of them does not reach the "
-                    "adapter, so a cut-in at 800 ms leaves both open")
+                     "vad_prefix_ms": better(prefix, "300"), "vad_sensitivity": better(low, "(LOW, LOW)")},
+                    "the cost of the relay against a client-direct connection is not measured: a session is always a relay")
 
 
 async def greeting(ctx: ProbeContext) -> ProbeResult:
@@ -663,7 +666,7 @@ PROBES: tuple[Probe, ...] = (
            {"shipped style at low, three runs of 10": 30, "quiet style at low, three runs of 10": 30,
             "shipped style at medium, three runs of 10": 30}, duplex_actions, _DUPLEX_USD),
     _probe(8, "Which end silence cuts nobody off?", ("end_silence_ms", "vad_prefix_ms", "vad_sensitivity"),
-           {"500 ms": 20, "800 ms": 20, "1200 ms": 20}, end_silence),
+           {"500 ms": 20, "800 ms": 20, "1200 ms": 20, "800 ms, prefix 300 ms": 20, "800 ms, sensitivity LOW": 20}, end_silence),
     _probe(9, "Which way of greeting is heard?", ("greeting_via", "greeting_deadline_s", "spoken_window_s"),
            {"speech request": 20, "start prompt": 20}, greeting),
     _probe(10, "How often is a hand-off missed, how late is it, and is a late answer spoken?",

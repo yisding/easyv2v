@@ -53,6 +53,7 @@ def text_answer(value: object) -> Answer:
 
 class PlainBrain:
     """A function as an agent: async, sync (in a worker thread) or an async generator."""
+    tool_specs: tuple[ToolSpec, ...]                       # only on what tool_loop() returns
     def __init__(self, fn: Callable[..., Any], *, window: int | None = None, info: BrainInfo | None = None) -> None:
         self._fn = fn
         self._window = window                              # turns to resend with every task; None: only what is new
@@ -151,8 +152,10 @@ def tool_loop(chat: Chat, *, tools: Sequence[Callable[..., Any] | ToolSpec], ins
                              "content": await _tool_result(specs, call, ctx)})
         return Answer(f"The agent did not finish within {max_steps} steps.", status="failed")
 
-    return PlainBrain(loop, info=BrainInfo(name="tool_loop", tools=ToolControl.INTERCEPT, memory="window",
-                                           tool_list=tuple((spec.name, spec.description) for spec in specs.values())))
+    brain = PlainBrain(loop, info=BrainInfo(name="tool_loop", tools=ToolControl.INTERCEPT, memory="window",
+                                            tool_list=tuple((spec.name, spec.description) for spec in specs.values())))
+    brain.tool_specs = tuple(specs.values())
+    return brain
 
 
 async def _tool_result(specs: Mapping[str, ToolSpec], call: ChatToolCall, ctx: BrainContext) -> str:

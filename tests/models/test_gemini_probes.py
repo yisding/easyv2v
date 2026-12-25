@@ -65,12 +65,12 @@ SHOWS = {"gem-1": ("thinking_level", "low 1/1"), "gem-2": ("stage_via", "stage 1
          "gem-11": ("join_results_ms", "both tools called 2/2")}
 
 
-SETTLES = {                                                # the Settles column of 8.8, and its session counts
+SETTLES = {                                                # the Settles column of 8.8, and the session counts
     "gem-1": ("thinking_level", 60), "gem-2": ("stage_via speech_after_replace_s", 80),
     "gem-3": ("note_slot guide_slot rule_cuts_speech note_spoke_window_s transcript_tail_s", 80),
     "gem-4": ("unbound_answer_slot", 20), "gem-5": ("inline_answer_s", 80), "gem-6": ("untranscribed_alarm_s on_untranscribed", 30),
     "gem-7": ("work_from_transcript allow_writes duplex_style thinking_level", 90),
-    "gem-8": ("end_silence_ms vad_prefix_ms vad_sensitivity", 60), "gem-9": ("greeting_via greeting_deadline_s spoken_window_s", 40),
+    "gem-8": ("end_silence_ms vad_prefix_ms vad_sensitivity", 100), "gem-9": ("greeting_via greeting_deadline_s spoken_window_s", 40),
     "gem-10": ("recover_handoffs reply_grace_s handoff_grace_s settle_ms reoffer_unheard spoken_window_s tell_slot "
                "unbound_answer_slot", 80),
     "gem-11": ("join_results_ms repair_tool_names no_reply_s", 40)}
@@ -109,6 +109,16 @@ async def test_probe_1_counts_calls_and_gives_a_verdict(fakes: Fakes, monkeypatc
     result = await BY_ID["gem-1"].run(context(fakes, rules, dry_run=False))
     assert result.sessions == 18 and result.verdict == {"thinking_level": "change to low"}
     assert "unset 0/6" in result.measured["thinking_level"] and "low 6/6" in result.measured["thinking_level"]
+
+
+@pytest.mark.virtual_time
+async def test_probe_8_varies_the_vad_on_the_wire(fakes: Fakes) -> None:
+    await BY_ID["gem-8"].run(context(fakes, lambda options: PLAYS["gem-8"]))
+    sent = [fake.received[0]["setup"]["realtimeInputConfig"]["automaticActivityDetection"] for fake in fakes]
+    assert sorted((vad["silenceDurationMs"], vad["prefixPaddingMs"], vad["startOfSpeechSensitivity"].rsplit("_", 1)[1],
+                   vad["endOfSpeechSensitivity"].rsplit("_", 1)[1]) for vad in sent) == [
+        (500, 100, "HIGH", "HIGH"), (800, 100, "HIGH", "HIGH"), (800, 100, "LOW", "LOW"), (800, 300, "HIGH", "HIGH"),
+        (1_200, 100, "HIGH", "HIGH")]
 
 
 async def test_study_order_is_random_and_repeatable() -> None:

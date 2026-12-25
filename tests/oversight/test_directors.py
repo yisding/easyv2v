@@ -28,7 +28,7 @@ EVERYTHING = (Note, Guide, Tell, Say, Correct, Silence, GoToStage, StopWork, End
 @pytest.fixture(autouse=True)
 def _nothing_is_slow(monkeypatch: pytest.MonkeyPatch) -> None:
     """A busy test machine must not get a function taken off the loop."""
-    monkeypatch.setattr(_clock, "wall", lambda: 1_000.0)
+    monkeypatch.setattr(_clock, "perf", lambda: 1_000.0)
 
 
 def overseer(runtime: FakeRuntime, *directors: Any) -> Oversight:
@@ -271,7 +271,7 @@ def test_a_key_of_somebody_above_is_left_alone(owner: Any, kept: int) -> None:
 @pytest.mark.virtual_time
 async def test_slow_director_function_leaves_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     wall = [0.0]
-    monkeypatch.setattr(_clock, "wall", lambda: wall[0])
+    monkeypatch.setattr(_clock, "perf", lambda: wall[0])
 
     def coach(view: ConversationView) -> Action:
         wall[0] += 0.030
@@ -287,6 +287,29 @@ async def test_slow_director_function_leaves_the_loop(monkeypatch: pytest.Monkey
     assert room.runtime.posted == [] and room.runtime.tasks
     await room.runtime.settle()
     assert verdict(room.runtime).result == Note("n")
+
+
+@pytest.mark.virtual_time
+async def test_a_director_class_gives_one_object_per_call() -> None:
+    made: list[Any] = []
+
+    class Coach:
+        def __init__(self) -> None:
+            made.append(self)
+            self.views: list[ConversationView] = []
+
+        async def review(self, view: ConversationView) -> Action:
+            self.views.append(view)
+            return Note("n")
+
+    rooms = [Room(Coach), Room(Coach)]
+    assert len(made) == 2 and made[0] is not made[1]
+    view = make_view()
+    rooms[0].oversight.on_timer("oversight:Coach", view, 100.0)
+    await rooms[0].runtime.settle()
+    done = verdict(rooms[0].runtime)
+    assert done.director == "Coach" and done.result == Note("n")
+    assert made[0].views == [view] and made[1].views == []
 
 
 # ---- adversarial ----------------------------------------------------------------------------------------------

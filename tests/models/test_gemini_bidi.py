@@ -39,7 +39,7 @@ TELL = "[app 7f3a] Say this to the caller in your own words: The slot just opene
 def bidi_setup(**fields: Any) -> p.SessionSetup:
     return make_setup(**{"model": "gemini-live-1", "instructions": "You are a receptionist.",
                          "input_format": AudioFormat("pcm16", 16_000), "tools": (ASK, FIND, HOURS), "has_agent": True,
-                         "eagerness": None, "end_silence_ms": 800, **fields})
+                         "eagerness": None, "end_silence_ms": 800, "repair_tool_names": True, **fields})
 
 
 def no_tap(direction: str, frame: Mapping[str, Any]) -> None:
@@ -186,6 +186,14 @@ async def test_bidi_calls_in_one_frame_carry_siblings() -> None:
         ("c1", "handoff", "ask_backend", "a slot", ("c2", "c3")), ("c2", "tool", "find_slots", None, ("c1", "c3")),
         ("c3", "tool", "clinic_hours", None, ("c1", "c2")), ("c4", "tool", "find_slots", None, ())]     # c2 only once
     assert calls[1].arguments == {"request": "a slot"}
+
+
+@virtual
+async def test_bidi_repairs_no_tool_name_when_the_setup_says_so() -> None:
+    server = FakeBidiServer([on("caller", Reaction("call", "find_slots"))], prefix="thinker:")
+    async with calling(server, repair_tool_names=False) as line:
+        await line.run(1.5, saying="slots")
+        assert line.of(p.WorkCall) == [] and line.of(p.Notice) == [p.Notice("unknown_tool", "thinker:find_slots")]
 
 
 @virtual
@@ -558,6 +566,7 @@ async def test_bidi_close_codes(code: int | None, reason: str, kind: str, retry:
         server.sock.drop(code, reason)
         last = await line.ended()
         assert (last.kind, last.retry, last.last_op_id, last.usage_confirmed) == (kind, retry, op, False)
+        assert last.resumable                              # also after 1007: the handle is for exactly this
         assert reason in last.reason
         line.link.submit(p.AppendFact("op_3", NOTE))                                  # after the end nothing happens
         line.link.push_audio(bytes(640))

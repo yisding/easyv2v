@@ -185,13 +185,16 @@ class Player:
             return Edge.OFFSET
         return None
 
-    def on_transcript(self, ev: Transcript, now: float) -> None:
+    def on_transcript(self, ev: Transcript, now: float) -> int:
+        # the segment the piece was put in
         """A caller's transcript is taken too: it lowers the confidence in what was heard meanwhile."""
         self._now = max(self._now, now)
         if ev.who == "caller":
-            if self.audible:
-                self.ledger.transcript(self._last.number if self._last else self._segment, ev, 0)
-            return
+            if not self.audible:
+                return self._segment
+            number = self._last.number if self._last else self._segment
+            self.ledger.transcript(number, ev, 0)
+            return number
         speech = self._speech_of(ev)
         rx_ms = speech.rx_ms
         if self._caps.transcript_times and ev.start_ms is not None:
@@ -207,6 +210,7 @@ class Player:
         self.ledger.transcript(speech.number, ev, round(rx_ms))
         if unsure:
             self.ledger._doubt(speech.number)
+        return speech.number
 
     def on_played(self, head: Playhead) -> Cut | None:
         # an amended Cut when a late report moved an ended epoch's cut

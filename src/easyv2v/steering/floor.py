@@ -43,6 +43,7 @@ class FloorTracker:
         # the voice and the model
         self._audible = self._speaking = False
         self._quiet_from: float | None = None
+        self._heard_at: float | None = None                # the newest played onset of an unfenced segment
         self._idle: bool | None = None
         self._gate: Literal["open", "closed", "exclusive"] = "open"
         self._work = False
@@ -131,6 +132,11 @@ class FloorTracker:
         if segment > self._newest_at_start and self._turn == "undecided":
             self._commit(now)
 
+    def voice_played(self, segment: int, now: float) -> None:
+        # the first voiced frame of an UNFENCED segment was played to the caller
+        self._see(now)
+        self._heard_at = now
+
     def voice_edge(self, audible: bool, speaking: bool, now: float) -> None:
         # Player.audible / Player.speaking changed
         self._see(now)
@@ -159,6 +165,12 @@ class FloorTracker:
         self._commit(now)
         if self._acks_itself:
             self._ack_for, self._ack_from = work_id, now
+
+    def work_answered(self, work_id: str, now: float) -> None:
+        # we answered that hand-off ourselves: its acknowledgement is no longer worth waiting for
+        self._see(now)
+        if self._ack_for == work_id:
+            self._ack_for = None
 
     def work(self, open: bool, now: float) -> None:
         self._see(now)
@@ -199,7 +211,8 @@ class FloorTracker:
             floor, talking, self._audible, self._speaking, self._idle, self._gate, self._turn, self._work,
             ack_owed=self._ack_for is not None, ack_owed_for=self._ack_for, speech_owed=self._speech_from is not None,
             caller_quiet_s=self._caller_quiet(now), voice_quiet_s=self._voice_quiet(now),
-            since_caller_text_s=self._since(self._text_at, now), caller_rev=self._caller_rev)
+            since_caller_text_s=self._since(self._text_at, now), caller_rev=self._caller_rev,
+            voice_heard_at=self._heard_at)
 
     def utterance_ended(self, now: float) -> bool:
         # True once per caller utterance

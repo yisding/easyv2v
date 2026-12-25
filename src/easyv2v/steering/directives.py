@@ -41,6 +41,11 @@ def _canonical(text: str, language: str = "en") -> str:
     return f" {_text.normalise(_text.number_words_to_digits(text, language))} "
 
 
+def _loose(text: str, language: str = "en") -> str:
+    """_canonical without possessive endings: "Dana's office" carries "Dana"."""
+    return re.sub(r"['\u2019]s(?= )", "", _canonical(text, language))
+
+
 def mentions(*phrases: str, window: Window = Window()) -> Expect:
     """Any of the phrases, after text normalisation."""
     def match(heard: str) -> bool:
@@ -59,8 +64,8 @@ def matches(pattern: str, *, window: Window = Window()) -> Expect:
 def conveys(text: str, *, language: str = "en", window: Window = Window()) -> Expect:
     """At least half of the key words of `text`, in one utterance. The default for Tell."""
     def match(heard: str) -> bool:
-        said = _canonical(heard, language)
-        keys = {_canonical(word, language) for word in _text.key_words(text, language)}
+        said = _loose(heard, language)
+        keys = {_loose(word, language) for word in _text.key_words(text, language)}
         if not keys:
             return len(said.split()) >= _FEW_WORDS
         return sum(key in said for key in keys) >= _CONTENT_SHARE * len(keys)
@@ -69,10 +74,12 @@ def conveys(text: str, *, language: str = "en", window: Window = Window()) -> Ex
 
 
 def carries(values: Sequence[str], *, language: str = "en", window: Window = Window()) -> Expect:
-    """Every value, in one utterance."""
+    """Every value, in one utterance. A value without a word (an empty argument) is skipped; with no value left,
+    any utterance of a few words counts, as for conveys()."""
     def match(heard: str) -> bool:
-        said = _canonical(heard, language)
-        return all(_canonical(value, language) in said for value in values)
+        said = _loose(heard, language)
+        wanted = [found for found in (_loose(value, language) for value in values) if found.strip()]
+        return all(found in said for found in wanted) if wanted else len(said.split()) >= _FEW_WORDS
 
     return Expect(f"carries {', '.join(values)}", match, window=window)
 

@@ -13,6 +13,8 @@ from tests.support import calls, simple_audio as audio_stand_ins, simple_parts, 
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "", None})
 _PROVIDER_KEYS = ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AZURE_OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+# A proxy on this machine would carry a connection past the block below, so no test sees one.
+_PROXIES = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "WS_PROXY", "WSS_PROXY")
 
 
 class NetworkBlocked(BaseException):
@@ -71,7 +73,7 @@ def pytest_unconfigure() -> None:
 
 @pytest.fixture(autouse=True)
 def _no_provider_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in _PROVIDER_KEYS:
+    for name in (*_PROVIDER_KEYS, *_PROXIES, *map(str.lower, _PROXIES)):
         monkeypatch.delenv(name, raising=False)
 
 

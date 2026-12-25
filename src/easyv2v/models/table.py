@@ -35,7 +35,7 @@ class Resolved:
     transport_out: AudioFormat
     def setup(self, *, instructions: str, seed: tuple[SeedTurn, ...] = (), tools: tuple[ToolDecl, ...] = (),
               has_agent: bool = False, voice: str | None = None, resume_token: str | None = None,
-              extra: Mapping[str, Any] | None = None) -> SessionSetup:
+              extra: Mapping[str, Any] | None = None, language: str | None = None) -> SessionSetup:
         """Fill the row's values and run model.check()."""
         behaviour = self.row.behaviour
         setup = SessionSetup(
@@ -44,6 +44,8 @@ class Resolved:
             eagerness=self._sent(behaviour.eagerness), ack_delay_ms=self._sent(behaviour.ack_delay_ms),
             end_silence_ms=self._sent(behaviour.end_silence_ms), thinking_level=self._sent(behaviour.thinking_level),
             resume_token=resume_token, extra=dict(extra or {}),
+            vad_prefix_ms=self._sent(behaviour.vad_prefix_ms), vad_sensitivity=self._sent(behaviour.vad_sensitivity),
+            repair_tool_names=bool(self._sent(behaviour.repair_tool_names)), language=language,
         )
         self.model.check(setup)
         return setup

@@ -165,6 +165,7 @@ class Link(ABC):
     """One connection. A pump decodes frames as they arrive, so close() works even when nobody reads events().
     It keeps no timers and holds no operation back."""
     _fatal: ClassVar[frozenset[int]] = frozenset()         # close codes that the same request would meet again
+    _resumable_1007: ClassVar[bool] = True                 # False: after a close with 1007 only a new session helps
 
     def __init__(self, sock: JsonSocket, setup: SessionSetup, row: ModelRow, tap: WireTap, decoder: Decoder) -> None:
         self._setup, self._row = setup, row
@@ -190,11 +191,14 @@ class Link(ABC):
             yield event
 
     def push_audio(self, frame: bytes) -> None:
-        if frame:
+        if frame and not self._closing:
             self._engine.send_audio(self._audio(frame), max(1, self._setup.input_format.ms_for(len(frame))))
 
     def submit(self, op: ModelOp) -> None:
-        for frame in self._encode(op):                     # E402 comes before anything is queued
+        frames = self._encode(op)                          # E402 comes before anything is queued
+        if self._closing:
+            return                                         # nothing may follow the goodbye
+        for frame in frames:
             self.send(frame, op.op_id)
 
     def send(self, frame: Mapping[str, Any], op_id: str | None = None) -> None:
@@ -281,7 +285,7 @@ class Link(ABC):
         if code == 1000:
             return Disconnected("closed", reason, "never")
         if code == 1007 and self._decoder.started:         # one of our messages broke it, most likely the last
-            return Disconnected("transient", reason, "now", last_op_id=self._last_op)
+            return Disconnected("transient", reason, "now", last_op_id=self._last_op, resumable=self._resumable_1007)
         if code == 1007 or code in self._fatal:
             return Disconnected("refused", reason, "never")
         return Disconnected("transient", reason, "backoff" if code in (1011, 1013) else "now")
@@ -298,7 +302,7 @@ class _BidiLink(Link):
     _fatal = frozenset({1008})
 
     def __init__(self, sock: JsonSocket, setup: SessionSetup, row: ModelRow, tap: WireTap, conn: int) -> None:
-        self._turns = _BidiDecoder(setup, conn, repair=row.behaviour.repair_tool_names.value)
+        self._turns = _BidiDecoder(setup, conn, repair=setup.repair_tool_names)
         super().__init__(sock, setup, row, tap, self._turns)
 
     def _audio(self, pcm: bytes) -> wire.Frame:

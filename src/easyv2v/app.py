@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, Unpack, get_
 
 from easyv2v import events as ev
 from easyv2v.brains.protocol import adapt_agent
-from easyv2v.errors import EasyV2VError, Issue, error, explain
+from easyv2v.errors import _REGISTRY, EasyV2VError, Issue, error, explain
 from easyv2v.journal.metrics import render_timeline
 from easyv2v.journal.writer import Journal
 from easyv2v.models.table import resolve, voice_model
@@ -29,7 +29,7 @@ from easyv2v.oversight import Monitor
 from easyv2v.profiles import BALANCED, FAST, STRICT, BridgePolicy, Limits, Profile
 from easyv2v.session.session import Session
 from easyv2v.steering.stages import StageMachine
-from easyv2v.text import did_you_mean
+from easyv2v.text import did_you_mean, has_table
 from easyv2v.tools import ToolRule, tool_spec
 from easyv2v.types import Strength, TaskStatus
 from easyv2v.view import ConversationView, Facts
@@ -217,7 +217,8 @@ class VoiceApp:
         if mode == "local" and transport_options is not None:
             attempt(lambda: _check_audio(found.transport.info))
         found.specs = tuple(spec.name for spec in specs)
-        rules = {spec.name: spec.rule for spec in specs} | dict(options.get("tool_rules") or {})
+        own = getattr(found.brain, "tool_specs", ())       # the agent runs these itself; the voice model does not see them
+        rules = {spec.name: spec.rule for spec in (*own, *specs)} | dict(options.get("tool_rules") or {})
         found.rules = rules | {name: replace(rules.get(name, ToolRule()), effect="read") for name in options.get("read_only", ())}
         for notice in caught:
             found.add(_from_warning(str(notice.message)))
@@ -412,8 +413,13 @@ def _advice(app: VoiceApp, found: _Found, options: Mapping[str, Any]) -> list[Ea
         warn("W109", repr(greeting if len(greeting) <= 60 else greeting[:57] + "..."))
     if found.profile.hold == "never" and any(monitor.mode == "hold" for monitor in options.get("monitors", ())):
         warn("W110")
+    if not has_table(language := options.get("language") or "en"):
+        warn("W111", repr(language))
     if found.brain is not None:
         info = found.brain.info
+        for code in dict.fromkeys(note.partition(":")[0] for note in info.notes):
+            if code in _REGISTRY:
+                warn(code)
         if info.tool_list is None and not options.get("agent_can"):
             warn("W107")
         if (asked := _approved_by_caller(found)) and not options.get("approvals"):

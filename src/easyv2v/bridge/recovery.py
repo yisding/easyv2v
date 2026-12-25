@@ -95,7 +95,7 @@ class Recovery:
             self._phrases.append((now, phrase))
         if claim is None or not heard or self._backed():
             return
-        self._runtime.emit(ClaimUnbacked(text=text))
+        self._runtime.emit(ClaimUnbacked(text=text.strip()))
         if self._correct:
             self._runtime.issue(Correct(_NOT_DONE, source="runtime"))
 

@@ -152,6 +152,37 @@ async def test_a_failing_tap_does_not_end_the_call() -> None:
 
 
 @pytest.mark.virtual_time
+async def test_engine_keeps_the_newest_audio_frame_and_only_audio_displaces_audio() -> None:
+    """An adapter sends its close message as audio of 0 ms, so that it leaves after the audio that already waits."""
+    client, _server_end = socket_pair()
+    engine = WireEngine(client, tap=_no_tap, audio_lane_ms=60)
+    last = {"type": "close"}
+    client.stall()
+    engine.send_control({"c": 0})
+    await _settle()                                         # this one is being written
+    for number in range(6):
+        engine.send_audio({"a": number}, 20)                # 120 ms: 0 to 2 are dropped
+    engine.send_audio(last, 0)
+    for number in range(1, 20):
+        engine.send_control({"c": number})
+    client.unstall()
+    await _settle()
+    control = [{"c": number} for number in range(20)]
+    assert client.sent == [*control, {"a": 3}, {"a": 4}, {"a": 5}, last]
+
+    client.stall()
+    engine.send_control({"c": 20})
+    await _settle()
+    engine.send_audio({"a": 6}, 500)                        # alone over the lane, so the next frame displaces it
+    engine.send_control({"c": 21})
+    engine.send_audio(last, 0)
+    client.unstall()
+    await _settle()
+    assert client.sent[len(control) + 4:] == [{"c": 20}, {"c": 21}, last]
+    await engine.close()
+
+
+@pytest.mark.virtual_time
 async def test_socket_random_lanes_keep_control_order_and_newest_audio() -> None:
     rng = random.Random(11)
     for _ in range(60):

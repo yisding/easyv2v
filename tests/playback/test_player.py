@@ -95,6 +95,40 @@ def test_lagging_transcripts_reach_their_own_segment() -> None:
     assert rig.player.heard(2).confidence is Confidence.HIGH
 
 
+def test_on_transcript_returns_the_segment_of_the_piece() -> None:
+    """Not always the newest one before the call: the session files the piece under this number."""
+    rig = Rig()
+    rig.say("one two")
+    rig.quiet(500)
+    rig.say("three")
+    assert rig.player.segment == 2
+    assert rig.text("one two", 0, 600) == 1                # it lags its audio
+    assert rig.text("three", 1_100, 1_400) == 2
+    assert rig.text(" four", 2_500, 2_800) == rig.player.segment == 3              # after a pause in the transcript
+    ahead = Rig(DUPLEX)
+    ahead.say("one two")
+    assert ahead.text("one two") == 1
+    ahead.quiet(800)
+    assert ahead.text(" three four") == 2                  # no times: the next sentence, ahead of its audio
+    ids = Rig(BIDI)
+    ids.burst("one", "g1")
+    ids.burst("two", "g2")
+    assert ids.text("one", generation="g1") == 1 and ids.text("two", generation="g2") == 2
+
+
+def test_on_transcript_returns_the_newest_segment_for_a_caller() -> None:
+    rig = Rig()
+    assert rig.player.on_transcript(Transcript("caller", "hello"), rig.now) == 0
+    rig.say("one two")
+    rig.text("one two", 0, 600)
+    before = [(turn.text, turn.unheard) for turn in rig.player.ledger.turns()]
+    assert rig.player.audible and rig.player.on_transcript(Transcript("caller", "sorry"), rig.now) == 1
+    rig.quiet(600)
+    assert not rig.player.audible and rig.player.on_transcript(Transcript("caller", "sorry"), rig.now) == 1
+    assert rig.player.segment == 1 and rig.player.heard(1).text == "one two"
+    assert "".join(before[0]) == "one two" and len(rig.player.ledger.turns()) == 1
+
+
 def test_edges_and_flags() -> None:
     rig = Rig()
     assert not (rig.player.producing or rig.player.speaking or rig.player.audible)

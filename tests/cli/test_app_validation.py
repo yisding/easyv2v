@@ -17,9 +17,10 @@ import pytest
 
 from easyv2v import app as app_module
 from easyv2v.app import SessionOptions, VoiceApp
+from easyv2v.audio.formats import AudioFormat
 from easyv2v.brains import tool_loop
 from easyv2v.brains.protocol import BrainInfo, BrainThread, ToolControl
-from easyv2v.errors import EasyV2VError, Issue
+from easyv2v.errors import EasyV2VError, Issue, error
 from easyv2v.models.gpt_live import GPTLive
 from easyv2v.oversight import Block, Monitor, Speech
 from easyv2v.profiles import FAST
@@ -179,6 +180,26 @@ def test_warnings_of_the_app_as_a_whole() -> None:
     assert FAST.hold == "never" and "W110" not in codes(app(monitors=[hold]))
     answered = app(agent=desk(needs_approval=frozenset({"book_slot"})), approvals=lambda call: None)
     assert "W106" not in codes(answered)                          # the app's own code answers those pauses
+
+
+def test_notes_of_the_agent_are_listed_once_by_code() -> None:
+    noted = app(agent=desk(notes=("W105: no memory", "W105: said again", "W999: not one of ours", "just a remark")))
+    assert codes(noted) == {"W105"}
+    found = issue(noted, "W105")                                  # issue() also checks that there is one
+    assert not found.blocking and found.message == error("W105").message and found.fix
+
+
+def test_a_language_without_phrases() -> None:
+    found = issue(app(language="xx"), "W111")
+    assert "'xx'" in found.message and found.fix and not found.blocking
+    for known in ({}, {"language": None}, {"language": "en-GB"}):
+        assert "W111" not in codes(app(**known))
+
+
+def test_an_unplayable_greeting_clip_is_reported() -> None:
+    clip = make_clip(fmt=AudioFormat("pcm16", 44_100))
+    assert issue(app(greeting=clip), "E103").blocking
+    assert codes(app(greeting=make_clip())) == set()
 
 
 def test_a_greeting_that_reads_like_an_instruction() -> None:

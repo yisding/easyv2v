@@ -6,13 +6,13 @@ import asyncio
 
 import pytest
 
-from easyv2v.events import GreetingMissed, SessionEnded
+from easyv2v.events import DeadAir, GreetingMissed, SessionEnded
 from easyv2v.models import protocol as p
 from easyv2v.profiles import IdlePolicy, Limits
 from easyv2v.steering.directives import GreetingLine, IdleLine, Say, Tell
 from easyv2v.steering.receipts import Receipt, ReceiptState
 from easyv2v.steering.stages import Stage
-from tests.session.kit import EPOCH_S, Call, calling, speaker
+from tests.session.kit import EPOCH_S, Call, calling, make_call, speaker
 from tests.support import make_clip
 
 pytestmark = pytest.mark.virtual_time
@@ -45,6 +45,27 @@ async def test_greeting_deadline_retry_fallback() -> None:
         await asyncio.sleep(8.0)
         assert len(call.ops(p.RequestSpeech)) == 1 and not call.got(GreetingMissed)
         assert receipts(call, GreetingLine)[0].state is ReceiptState.OBSERVED
+
+
+async def test_a_short_greeting_is_heard_by_its_own_length() -> None:
+    async with calling(greeting="Hello there.") as call:
+        await asyncio.sleep(0.5)
+        call.voice.say("hello there")
+        await asyncio.sleep(4.0)
+        greeting, = receipts(call, GreetingLine)
+        assert greeting.proven and len(call.ops(p.RequestSpeech)) == 1
+
+
+async def test_a_session_that_starts_late_on_the_clock_is_not_idle() -> None:
+    await asyncio.sleep(100.0)
+    call = make_call(idle=IdlePolicy(after_s=8.0), limits=Limits(idle_close_s=20.0), transport_options=PHONE)
+    await call.session.start()
+    call.voice.begin()
+    await asyncio.sleep(3.0)
+    assert not receipts(call, IdleLine) and not call.got(DeadAir) and not call.transport.performed
+    assert not call.core.closing
+    await call.session.stop(force=True)
+    call.voice.end()
 
 
 async def test_caller_speaking_first_cancels_the_greeting() -> None:

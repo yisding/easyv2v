@@ -14,6 +14,7 @@ from easyv2v.audio.formats import AudioFormat, Clip
 from easyv2v.brains.protocol import Answer, Question
 from easyv2v.errors import EasyV2VError
 from easyv2v.events import CallerSaid, QuestionAnswered, QuestionAsked, SessionStarted, ToolDenied
+from easyv2v.journal.writer import read_journal
 from easyv2v.models import protocol as p
 from easyv2v.session.session import Session
 from easyv2v.steering.receipts import ReceiptState
@@ -40,7 +41,7 @@ async def test_a_promise_without_a_handoff_is_recovered() -> None:
         await caller.says("I'd like a refund for order seven")
         await caller.hears("refund is approved")
     assert session.report().handoffs.recovered == 1 and not [op for op in model.ops if isinstance(op, p.AnswerWork)]
-    a.assert_every_answer_told(session)                    # the report's task says `nothing`: the journal's answer_told counts
+    a.assert_every_answer_told(session)                    # from the journal's answer_told record
     a.assert_task(session, origin="recovered", told="heard")
     a.assert_no_added_delay(session)
     a.assert_heard(session, "the refund is approved")
@@ -212,6 +213,39 @@ def test_obedience_zero_with_the_real_app() -> None:
         call.run_until_quiet()
         assert call.voice_claimed("ten") and call.voice_said("one two") and not call.voice_said("ten")
         a.assert_receipt(call, "silence", "enforced")
+
+
+def test_rehearse_leaves_no_journal_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.delenv("EASYV2V_JOURNAL", raising=False)
+    for options in ({}, {"journal": True}):
+        app = VoiceApp("You are a receptionist.", greeting="Welcome to Bright Dental.", **options)       # type: ignore[arg-type]
+        with rehearse(app) as call:
+            call.run_until_quiet()
+            report = call.report
+            assert report.journal is not None and report.journal.exists()
+            for subject in (call, report, report.journal):                       # the file has caught up with the call
+                a.assert_event(subject, SessionStarted)
+                a.assert_receipt(subject, "greeting", "observed")
+            assert len(list(read_journal(report.journal))) == len(list(call.session._journal.records()))
+        assert list(tmp_path.iterdir()) == [], "neither .easyv2v nor the temporary directory"
+        a.assert_heard(call, "Bright Dental")
+        a.assert_event(call, SessionStarted)
+        assert "Bright Dental" in call.timeline and call.report.turns
+
+    with pytest.raises(EasyV2VError), rehearse(VoiceApp("You are a receptionist."), faults=[Fault("start_error")]):
+        pass
+    assert list(tmp_path.iterdir()) == [], "a call that did not start leaves nothing either"
+
+    mine = tmp_path / "x.jsonl"
+    with rehearse(VoiceApp("You are a receptionist.", journal=mine)) as call:
+        call.run_for(0.5)
+        assert call.report.journal == mine
+    assert mine.exists() and list(tmp_path.iterdir()) == [mine]
+    with rehearse(VoiceApp("You are a receptionist.", journal=False)) as call:
+        call.run_for(0.5)
+        assert call.report.journal is None
 
 
 def test_rehearse_refuses_a_real_framework_agent_with_a_live_model() -> None:

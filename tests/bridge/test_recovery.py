@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from easyv2v.brains.protocol import Answer
-from easyv2v.events import ClaimUnbacked, HandoffAdopted, HandoffRecovered, Problem, PromiseUnbacked
+from easyv2v.app import VoiceApp
+from easyv2v.brains.protocol import Answer, Question
+from easyv2v.events import (
+    ClaimUnbacked,
+    HandoffAdopted,
+    HandoffRecovered,
+    Problem,
+    PromiseUnbacked,
+    QuestionAnswered,
+    QuestionAsked,
+)
 from easyv2v.profiles import BALANCED, STRICT
-from easyv2v.steering.directives import Correct
+from easyv2v.steering.directives import Correct, QuestionLine
 from easyv2v.steering.receipts import ReceiptState
-from easyv2v.types import TaskStatus, Told
+from easyv2v.testing.brain import Ask, ScriptedBrain, Wait
+from easyv2v.testing.rehearse import rehearse
+from easyv2v.testing.script import on_caller
+from easyv2v.types import Floor, TaskStatus, Told
 from tests.bridge.rig import BIDI, DUPLEX, Rig
-from tests.support import make_row
+from tests.support import caller, make_row, make_tool
 
 
 def _rules(rig: Rig) -> list[str]:
@@ -175,8 +188,9 @@ async def test_claim_and_promise_events_have_one_owner() -> None:
     rig.say("Book me in on Thursday.")
     rig.voice("I have booked it for you.", heard=False)
     assert not rig.runtime.emitted(ClaimUnbacked)          # only the journal knows; the caller heard nothing
-    rig.voice("I have booked it for you.")
-    assert len(rig.runtime.emitted(ClaimUnbacked)) == 1 and len(rig.issued(Correct)) == 1
+    rig.voice(" I have booked it for you.")
+    assert [event.text for event in rig.runtime.emitted(ClaimUnbacked)] == ["I have booked it for you."]
+    assert len(rig.issued(Correct)) == 1
     rig.exchange_settled()
     rig.exchange_settled()
     assert len(rig.runtime.emitted(PromiseUnbacked)) == 1 and len(rig.runtime.emitted(ClaimUnbacked)) == 1
@@ -196,7 +210,6 @@ async def test_claim_and_promise_events_have_one_owner() -> None:
 
 
 async def test_the_reply_to_an_approval_is_not_a_missed_handoff() -> None:
-    from easyv2v.brains.protocol import Question
     rig = Rig(real_gateway=True, triage=lambda view: True)
     run = await rig.running("Book me in on Thursday.")
     await rig.advance(1.0)
@@ -235,7 +248,6 @@ async def test_a_failing_triage_is_reported() -> None:
 
 async def test_duplex_transcript_driven_tasks_and_writes_denied() -> None:
     from easyv2v.tools import ToolRefused
-    from tests.support import make_tool
 
     async def book() -> str:
         raise AssertionError("a write ran on a model that cannot be asked")
@@ -267,3 +279,119 @@ async def test_bidi_recovery_uses_the_same_rules() -> None:
     rig.agent.runs[0].answer("Booked.")
     await rig.turn()
     assert rig.answers[0].directive.work_id is None
+
+
+# ---- the reply to a question is not a new request (6.8) ----
+async def _asked(rig: Rig, reply: str = "Yes.") -> None:
+    """The agent asks, the question is heard, the caller replies."""
+    rig.say("Book me in on Thursday.")
+    rig.call(tool="ask_agent", request="Book me in on Thursday.")
+    await rig.silence(1.0, step=0.1)
+    assert rig.approvals.open_question is not None
+    line = rig.issued(QuestionLine)[-1]
+    line.move(ReceiptState.SENT)
+    rig.approvals.on_receipt(line.move(ReceiptState.OBSERVED), rig.now, rig.now)
+    await rig.advance(1.0)
+    rig.say(reply)
+    await rig.advance(0.3)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("name", ["openai/gpt-live-1.2", BIDI])
+@pytest.mark.parametrize("after", [0.0, 5.0])
+@pytest.mark.parametrize("tail", ["", " please, go ahead"])
+async def test_a_reply_handed_over_again_starts_no_second_task(name: str, after: float, tail: str) -> None:
+    """The voice hands the caller's "yes" over, 300 ms later: while the task goes on, or when it has just ended. The last
+    words of the reply may arrive after the question was closed on the first."""
+    brain = ScriptedBrain(Ask(Question("Shall I book it?")), Wait(after), "It is booked.")
+    rig = Rig(name, agent=cast(Any, brain), real_gateway=True)
+    await _asked(rig)
+    assert (rig.ledger.active is None) is (after == 0.0)
+    if after == 0.0:                                       # the first answer has left
+        rig.move(rig.answers[0], ReceiptState.SENT)
+    if tail:
+        rig.say(tail, grow=True)
+        await rig.advance(0.3)
+    rig.call(tool="ask_agent", request="yes")
+    await asyncio.sleep(after)                             # the agent's own clock
+    await rig.advance(7.0)
+    assert [event.kind for event in rig.runtime.emitted(QuestionAnswered)] == ["yes"]
+    assert len(rig.ledger.all) == len(rig.runtime.emitted(QuestionAsked)) == len(brain.tasks) == 1
+    assert rig.task().revision == 1 and rig.task().status is TaskStatus.DONE
+    assert [event.provider_id for event in rig.runtime.emitted(HandoffAdopted)] == ["w2"]
+    for line in rig.answers:
+        if line.state is ReceiptState.HELD:
+            rig.move(line, ReceiptState.SENT)
+    assert not rig.ledger.unanswered()
+
+
+async def test_words_after_the_reply_are_a_new_request() -> None:
+    for spoken in ("words", "tail", "backchannel", "sound"):
+        brain = ScriptedBrain(Ask(Question("Shall I book it?")), "It is booked.", "Noted.")
+        rig = Rig(BIDI, agent=cast(Any, brain), real_gateway=True)
+        await _asked(rig)
+        rig.move(rig.answers[0], ReceiptState.SENT)
+        await rig.silence(2.0)
+        if spoken == "words":
+            rig.say("And a taxi please.")
+        elif spoken == "tail":                             # the same turn goes on, and says something else
+            rig.say(" and a taxi", grow=True)
+        elif spoken == "backchannel":                      # the Core does not pass these on; the transcript has them
+            view = rig.runtime.view()
+            rig.runtime.set_view(turns=(*view.turns, caller("Okay.", rig.now)))
+        else:                                              # heard by the VAD, never transcribed
+            rig.floor(Floor.QUIET, caller_quiet_s=0.1)
+        rig.call(tool="ask_agent", request="and a taxi")
+        await rig.advance(1.0)
+        assert len(rig.ledger.all) == 2 and brain.tasks[-1].id == "t2", spoken
+
+
+async def test_a_tool_the_caller_just_confirmed_is_not_called_twice() -> None:
+    ran: list[str] = []
+
+    async def book(day: str) -> str:
+        ran.append(day)
+        return f"{day} is booked"
+    tool = make_tool("book_slot", book, properties={"day": {"type": "string"}}, confirm="Shall I book {day}?")
+    rig = Rig(BIDI, real_gateway=True, tools=[tool])
+    rig.say("Book Thursday.")
+    await rig.silence(3.0)
+    rig.call("a", kind="tool", tool="book_slot", arguments={"day": "Thursday"})
+    await rig.silence(1.0, step=0.1)
+    line = rig.issued(QuestionLine)[0]
+    assert [(work.work_id, work.form) for work in rig.works] == [("a", "receipt")]
+    line.move(ReceiptState.SENT)
+    rig.approvals.on_receipt(line.move(ReceiptState.OBSERVED), rig.now, rig.now)
+    await rig.advance(1.0)
+    rig.say("Yes.")
+    await rig.silence(1.0, step=0.1)
+    # the receipt closed the call, so the result is told unbound
+    assert ran == ["Thursday"] and rig.task().status is TaskStatus.DONE
+    (answer,) = rig.answers
+    assert answer.directive.work_id is None and "Thursday is booked" in answer.directive.text
+    assert [(work.work_id, work.form) for work in rig.works] == [("a", "receipt")]
+    rig.move(answer, ReceiptState.SENT, ReceiptState.OBSERVED, effect=rig.now)
+    assert rig.task().told is Told.HEARD
+
+    rig.call("b", kind="tool", tool="book_slot", arguments={"day": "Thursday"})
+    await rig.silence(1.0, step=0.1)
+    assert len(rig.ledger.all) == len(rig.issued(QuestionLine)) == 1 and not rig.ledger.unanswered()
+    assert [(work.work_id, work.form) for work in rig.works] == [("a", "receipt"), ("b", "silent")]
+    rig.call("c", kind="tool", tool="book_slot", arguments={"day": "Friday"})      # the next step, not a repeat
+    await rig.silence(1.0, step=0.1)
+    assert len(rig.ledger.all) == len(rig.issued(QuestionLine)) == 2 and ran == ["Thursday"]
+
+
+@pytest.mark.parametrize("like", ["openai/gpt-live-1.2", BIDI, "scripted/turn-based"])
+def test_a_reply_handed_over_again_in_a_real_session(like: str) -> None:
+    """The real transcript timing: the question closes on "yes", "please" comes 200 ms later, then the hand-off."""
+    agent = ScriptedBrain(Ask(Question("Shall I book the three o'clock slot?")), "It is booked for Friday at three.")
+    script = [on_caller("please book").hands_off(), on_caller("yes").hands_off(after_ms=300, ack=None)]
+    with rehearse(VoiceApp("You are a receptionist.", agent=agent, journal=False), like=like, script=script) as call:
+        call.caller_says("please book me for friday")
+        call.run_until(lambda rehearsal: rehearsal.voice_said("three o'clock slot"), limit_s=30.0)
+        call.caller_says("yes please")
+        call.run_for(30.0)
+        assert [event.kind for event in call.events(QuestionAnswered)] == ["yes"]
+        assert len(call.events(QuestionAsked)) == len(call.events(HandoffAdopted)) == len(call.report.tasks) == 1
+        assert call.voice_said("booked for Friday at three")

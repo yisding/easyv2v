@@ -5,12 +5,14 @@ from __future__ import annotations
 import inspect
 import random
 from dataclasses import replace
+from datetime import date
 
 import pytest
 
 from easyv2v.brains.protocol import Answer
 from easyv2v.prompts import text as wrap
 from easyv2v.steering.directives import Guide, Note, ProgressNote, Retraction, StageNote, StateCard
+from easyv2v.steering.stages import Stage, StageMachine
 from easyv2v.steering.store import DesiredState
 from easyv2v.text import estimate_tokens
 from tests.support import assistant, caller, make_action, make_brain_task, make_task
@@ -195,6 +197,36 @@ Request: move my appointment ... Friday"""
     assert wrap.render_task(task) == rest
     assert wrap.render_task(replace(task, first=True)) == f"{wrap.agent_addendum(None)}\n{rest}"
     assert task.render() == rest
+
+
+def test_render_task_uses_the_addendum_of_the_policy() -> None:
+    built_in = f"{wrap.agent_addendum(None)}\nRequest: hello"
+    for addendum, wanted in ((None, "Request: hello"), ("Be terse.", "Be terse.\nRequest: hello"), ("", built_in)):
+        assert wrap.render_task(make_brain_task("hello", first=True, addendum=addendum)) == wanted
+        assert wrap.render_task(make_brain_task("hello", first=False, addendum=addendum)) == "Request: hello"
+    assert wrap.render_task(make_brain_task("hello", first=True)) == built_in
+
+
+def test_render_task_shows_the_arguments_of_earlier_calls() -> None:
+    def shown(**arguments: object) -> str:
+        done = make_action("find_slots", effect="read", arguments=arguments)
+        return wrap.render_task(make_brain_task("x", first=False, already_done=(done,))).splitlines()[0]
+
+    head = "Already done by an earlier attempt: "
+    assert shown(day="Thursday") == f'{head}find_slots(day="Thursday") -> finished.'
+    assert shown(city="Köln", n=2, at=date(2030, 1, 2)) == f'{head}find_slots(city="Köln", n=2, at="2030-01-02") -> finished.'
+    assert shown() == f"{head}find_slots -> finished."
+    whole = 'text="' + "x" * 113 + '"'
+    assert len(whole) == 120 and shown(text="x" * 113) == f"{head}find_slots({whole}) -> finished."
+    cut = shown(text="x" * 114).removeprefix(f"{head}find_slots(").removesuffix(") -> finished.")
+    assert len(cut) == 120 and cut.endswith("x...")
+
+
+def test_a_stage_refusal_is_closed_once() -> None:
+    machine = StageMachine([Stage("verify", "Ask for the date of birth.", tools=())])
+    refusal = machine.allows("book_slot")
+    assert refusal is not None and wrap.denied(refusal) == (
+        "DENIED: book_slot is not available in stage 'verify'. It has NOT run. Continue with: Ask for the date of birth.")
 
 
 def test_render_task_leaves_empty_lines_out() -> None:

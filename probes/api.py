@@ -1,4 +1,4 @@
-"""What a live probe is, and what it may use."""
+"""What a live probe is, and what it may use. A probe module lists its probes in a module-level tuple `PROBES`."""
 
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ class ProbeResult:
 class ProbeContext(Protocol):
     """What a probe may use. The runner (WP9) implements it; tests use FakeProbeContext from the support kit."""
     dry_run: bool
-    async def session(self, **session_options: Any) -> Session: ...        # a live session, or one over the provider's fake
-    async def caller_audio(self, text: str) -> bytes: ...                  # cached spoken caller line
+    async def session(self, **session_options: Any) -> Session: ...        # a live session, or one over the provider's fake.
+        # Not started: the probe enters it. Every option goes to Session; `model` may be a VoiceModel
+    async def caller_audio(self, text: str) -> bytes: ...                  # cached spoken caller line, pcm16 at 24 kHz
     def spoken_within(self, session: Session, seconds: float) -> bool: ... # audio energy, not acks
     def log(self, line: str) -> None: ...
 

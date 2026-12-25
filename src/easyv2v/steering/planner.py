@@ -399,7 +399,8 @@ def lower(batch: Sequence[Pending], plan: Plan, row: ModelRow, s: Situation, ids
         if p.route is Route.REPLACE:
             ops += [ReplaceInstructions(op_id(), s.instructions, s.tools if _supports(caps.replace_tools) else None),
                     AppendFact(op_id(), render(item, Route.FACT))]
-        elif p.route is Route.LOCAL and isinstance(item.directive, StageNote) and _supports(caps.replace_tools):
+        elif p.route is Route.LOCAL and isinstance(item.directive, StageNote) and _supports(
+                caps.replace_tools) and not _supports(caps.replace_instructions):  # else the tools travel with the instructions
             ops.append(ReplaceTools(op_id(), s.tools))
     rules.sort(key=lambda item: item.kind is not Kind.STAGE)                     # stable: the stage note leads
     ops += [AppendRule(op_id(), text) for text in _merged(render(item, Route.RULE) for item in rules)]

@@ -14,12 +14,13 @@ from easyv2v.models.protocol import AnswerWork
 from easyv2v.profiles import BALANCED, BridgePolicy
 from easyv2v.prompts import text as wrap
 from easyv2v.steering.directives import AnswerLine, ProgressNote, ReofferLine, Say, StatusLine
-from easyv2v.steering.receipts import ReceiptState
+from easyv2v.steering.receipts import Plan, ReceiptState, Route
 from easyv2v.steering.stages import StageDecision
-from easyv2v.types import Floor, TaskStatus, Told
+from easyv2v.types import Floor, LatencyClass, LatencyCost, Strength, TaskStatus, Told
 from easyv2v.view import CallHandle
 from tests.bridge.rig import BIDI, DUPLEX, Rig
-from tests.support import double, make_clip, make_row
+from tests.support import double, make_clip, make_row, make_tool
+from tests.support.runtime import DEFAULT_PLAN
 
 S = ReceiptState
 MAX = 400
@@ -358,3 +359,97 @@ async def test_an_answer_is_spoken_when_the_agent_changed_the_stage() -> None:
     run.answer("Now for the booking.")
     await rig.turn()
     assert len(rig.answers) == 1
+
+
+# ---- answers without a receipt: judged by ear (I10) ----
+async def _by_ear() -> Rig:
+    """Two sibling calls answered in one message at a moment when nobody speaks."""
+    async def look_up() -> str:
+        return "free"
+    rig = Rig(BIDI, real_gateway=True, tools=[make_tool("look_up", look_up, effect="read")])
+    rig.floor(Floor.WORKING, voice_heard_at=rig.now - 3.0)           # the voice was heard before all this
+    for id, sibling in ("ab", "ba"):
+        rig.call(id, kind="tool", tool="look_up", siblings=(sibling,))
+    await rig.advance(0.2)
+    assert len(rig.runtime.ops) == 1 and rig.task().told is Told.SENT
+    return rig
+
+
+async def test_by_ear_audible_is_not_heard_until_it_was_played() -> None:
+    rig = await _by_ear()
+    began = rig.now
+    for heard_at in (None, began - 1.0):                   # about to be played; only older audio was
+        rig.runtime.advance(0.3)
+        rig.floor(Floor.VOICE, voice_heard_at=heard_at)
+        assert rig.task().told is Told.SENT and not rig.runtime.emitted(AnswerTold)
+    rig.runtime.advance(0.3)
+    rig.floor(Floor.VOICE, voice_heard_at=rig.now - 0.1)
+    assert {task.told for task in rig.ledger.all if task.answer} == {Told.HEARD}
+    told = rig.runtime.emitted(AnswerTold)[0]
+    since = rig.results._waiting("t1", rig.now).since
+    assert told.answer_ms == pytest.approx((rig.now - 0.1 - since) * 1000)
+
+
+async def test_by_ear_audio_cut_before_it_played_is_offered_again() -> None:
+    rig = await _by_ear()
+    rig.runtime.advance(0.3)
+    rig.floor(Floor.VOICE, voice_heard_at=None)
+    await rig.silence(4.5)
+    assert rig.answers and all(line.directive.work_id is None for line in rig.answers)
+    assert len(rig.answers) == 2 and rig.task().told is Told.READY     # one re-offer for each of the two results
+    assert not [event for event in rig.runtime.emitted(AnswerTold) if event.told == "heard"]
+
+
+# ---- a bound line that was refused closes its id once ----
+_REFUSED = Plan(Route.REFUSED, Strength.UNSUPPORTED, LatencyCost(LatencyClass.LOCAL))
+
+
+async def test_an_answer_our_planner_refused_closes_its_id_at_the_provider() -> None:
+    rig = Rig()
+    rig.runtime.plan_for = lambda line: _REFUSED if line.work_id else DEFAULT_PLAN
+    refused = await _refused(rig)
+    assert [(work.work_id, work.form, work.text) for work in rig.works] == [("w1", "silent", wrap.REVISED)]
+    assert not rig.ledger.unanswered()
+    assert [line.directive.work_id for line in rig.answers] == ["w1", None]
+    assert rig.answers[1].directive.text == refused.directive.text
+
+    wire = Rig()                                           # the provider refused: the id is gone there
+    await _refused(wire)
+    assert not wire.works and not wire.ledger.unanswered()
+    assert [line.directive.work_id for line in wire.answers] == ["w1", None]
+
+
+async def _refused(rig: Rig) -> Any:
+    run = await rig.running()
+    run.answer("Thursday at nine is free.")
+    await rig.turn()
+    line = rig.answers[0]
+    rig.move(line, S.REFUSED)
+    return line
+
+
+@pytest.mark.parametrize("ours", [True, False])
+async def test_a_refused_status_line_closes_its_id_once(ours: bool) -> None:
+    rig = Rig()
+    if ours:
+        rig.runtime.plan_for = lambda line: _REFUSED if line.work_id else DEFAULT_PLAN
+    await rig.running()
+    rig.say("How is it going?")
+    rig.call()
+    await rig.advance(0.4)
+    rig.move(rig.updates[0], S.REFUSED)
+    assert [(work.work_id, work.form) for work in rig.works] == ([("w2", "silent")] if ours else [])
+    assert rig.ledger.unanswered() == ("w1",)
+    assert [line.directive.work_id for line in rig.updates] == ["w2", None]
+
+
+async def test_an_answer_heard_with_low_confidence_is_heard_once() -> None:
+    rig = Rig()
+    line = await _answered(rig)
+    rig.move(line, S.SENT)
+    assert rig.task().told is Told.SENT and not line.proven
+    rig.move(line, S.OBSERVED, effect=rig.now, confidence="low")
+    assert line.proven and rig.task().told is Told.HEARD and rig.task().offers == 1
+    for _ in range(4):
+        rig.results.on_caller_turn(rig.now)
+    assert len(rig.runtime.issued) == 1 and [event.told for event in rig.runtime.emitted(AnswerTold)] == ["heard"]

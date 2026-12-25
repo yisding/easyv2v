@@ -87,6 +87,13 @@ def test_expect_builders(simple_text: None) -> None:
     assert d.never(d.mentions("refund")).polarity == "must_not"
     assert d.conveys("Your order 42 arrives Tuesday").match("It should arrive on Tuesday, that is order forty two.")
     assert not d.carries(["Thursday", "9:30"]).match("Shall I book Thursday?")
+    # a possessive ending is not a different word, in either direction
+    assert d.conveys("Call Dana").match("I will ring Dana's office") and d.carries(["Dana's"]).match("Is this Dana?")
+    assert not d.conveys("Call Dana").match("I will ring Daniel's office")
+    assert not d.words_of("call Dana").match("call Dana's")              # word for word stays word for word
+    # an empty value cannot be heard, so it is not asked for; with nothing to check, a word or two is not enough
+    assert d.carries(["Thursday", "", " "]).match("Shall I book Thursday?")
+    assert d.carries([""]).match("Shall I book it?") and not d.carries([""]).match("Um")
     assert d.any_speech().match("Hello there, welcome") and not d.any_speech().match("Hello")
     assert d.words_of(make_clip("Say exactly this.")).match("say exactly this")
     assert d.judged("polite", lambda heard: "please" in heard).match("yes please")

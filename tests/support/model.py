@@ -53,7 +53,8 @@ class StubLink:
         self.feed(p.Transcript("caller", text))
 
     def ack(self, op_id: str) -> None:
-        self.feed(p.OpAcked(op_id))
+        if not self._ended:                                # an op written to a dead link is never acknowledged
+            self.feed(p.OpAcked(op_id))
 
     def drop(self, reason: str = "lost", *, last_op_id: str | None = None) -> None:
         """The connection dies on its own."""

@@ -50,6 +50,7 @@ class Checker:
         self.dropped: set[int] = set()             # links that ended before the call did
         self.withdrawn: dict[str, float] = {}
         self.replies: list[tuple[str, str, float]] = []      # (work id, form, at)
+        self.answered: dict[str, float] = {}       # task id -> when its answer first left
         self._stale = 0
         self._epoch, self._cursor = 0, 0
         self._receipts: dict[str, ReceiptState] = {}
@@ -185,6 +186,8 @@ class Checker:
             if receipt.settled:
                 continue
             slot, directive = item.plan.slot, item.directive
+            if item.kind is Kind.ANSWER and directive.task_id is not None:
+                self.answered.setdefault(directive.task_id, now)
             if slot is None or item.kind in _SEQUENCE:
                 continue
             hazard = Floor.CALLER not in slot.send_in                  # a turn-based model takes a note at any time
@@ -227,7 +230,11 @@ class Checker:
                 continue
             if work_id in self.withdrawn:
                 self.fail("I9", f"{work_id} was answered after it had been withdrawn")
-            self.replies.append((work_id, getattr(answer, "form", "spoken"), self.call.now))
+            self.replies.append((work_id, answer.form, self.call.now))
+            if answer.form == "spoken":
+                for task in self.parts.ledger.all:
+                    if work_id in task.provider_ids:
+                        self.answered.setdefault(task.id, self.call.now)
 
     # ---- after every step ----
     def _published(self, event: Event) -> None:
@@ -236,8 +243,16 @@ class Checker:
             self._barged = True
         elif isinstance(event, QuestionAnswered) and event.kind == "yes":
             self._approved(event)
-        elif isinstance(event, AnswerTold) and event.told == Told.HEARD and not self.call.played:
-            self.fail("I10", f"the answer of {event.task_id} counts as heard, and nothing was played")
+        elif isinstance(event, AnswerTold) and event.told == Told.HEARD:
+            since = self.answered.get(event.task_id, 0.0)
+            if not self._sound_since(since):
+                self.fail("I10", f"the answer of {event.task_id} counts as heard, and no sound was played since {since:.2f}")
+
+    def _sound_since(self, when: float) -> bool:
+        """Has the caller heard a sound, the model's or a clip's, after this moment? By the samples that were played."""
+        fmt = self.call.transport.output_format
+        return any(any(pcm[max(0, int((when - run.at) * fmt.rate)) * fmt.sample_width:])
+                   for run, pcm, _ in self.call.transport.played_runs())
 
     def _approved(self, event: QuestionAnswered) -> None:
         """I11: a yes that began when the caller had heard the question to its last value."""

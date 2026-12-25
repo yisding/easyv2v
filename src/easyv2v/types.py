@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from typing import Any, Literal
 
@@ -65,7 +66,9 @@ class FloorState:
     caller_quiet_s: float
     voice_quiet_s: float
     since_caller_text_s: float
-    caller_rev: int                # +1 for every non-backchannel caller utterance confirmed by a TRANSCRIPT (never by VAD alone)
+    caller_rev: int                # +1 for every non-backchannel caller transcript FRAGMENT (never by VAD alone)
+    voice_heard_at: float | None = None   # when the first voiced frame of the newest unfenced model segment was PLAYED
+                                          # (loop time); None before any. Played evidence, which voice_audible is not
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +117,7 @@ class ActionRecord:
     revision: int                                 # task revision it was admitted under
     label: str = ""                               # truthful status label, e.g. "checking the schedule"
     result: Any = None
+    arguments: Mapping[str, Any] = field(default_factory=dict)    # as admitted, after a gate's rewrite
 
 
 @dataclass(frozen=True, slots=True)

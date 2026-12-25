@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 _ENDED = frozenset({TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.STOPPED, TaskStatus.NOISE})
 _CAUGHT_UP_S = 0.2                                         # the transcript has reached the hand-off, give or take this
-_STOP_WORDS = 5                                            # a stop order is shorter than this
+_TRAILING_S = 0.5                                          # caller audio may outlast the transcript of a reply by this
 _FILLERS = frozenset({"no", "please", "ok", "okay"})       # "no, stop please" is only a stop phrase
 
 
@@ -76,6 +76,15 @@ class _Run:
     name: str
     begun: bool = False                                    # a task cancelled before its first step runs nothing at all
     ended: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass(slots=True, eq=False)
+class _Replied:
+    """The last caller words were the reply to a question of this task."""
+    task_id: str
+    kind: str                                              # "yes", "no" or "text"
+    words: int                                             # Bridge._words at that time
+    until: float                                           # when the last piece of the reply came
 
 
 @dataclass(slots=True, eq=False)
@@ -154,6 +163,7 @@ class Bridge:
         self._utterance = ""
         self._stopping = False                             # a partial began with a stop phrase
         self._asked_until = float("-inf")                  # when the last question to the caller was closed
+        self._replied: _Replied | None = None              # the task whose question took the last caller words
         self._question_at: tuple[str, float] | None = None         # the agent's last answer asked something: task, time
         approvals.on_asking = self._on_asking
 
@@ -173,7 +183,8 @@ class Bridge:
             return
         self._join_group(ev, now)
         if ev.kind == "tool":
-            self._start_tool(ev, now)
+            if not self._repeats_the_asked(ev, now):
+                self._start_tool(ev, now)
             return
         if self._brain is None:
             self._no_agent(ev)
@@ -184,7 +195,7 @@ class Bridge:
         if asking and job is not None:
             self._adopt(job, ev)
         elif job is None:
-            if not self._repeats_the_last(ev):
+            if not self._repeats_the_last(ev, now):
                 self._open(ev, now)
         elif job.phase in ("settling", "ready"):           # not running yet: the later hand-off knows more
             self._adopt(job, ev)
@@ -234,14 +245,54 @@ class Bridge:
         self._ledger.attach(job.id, ev.work_id)
         self._runtime.emit(HandoffAdopted(task_id=job.id, provider_id=ev.work_id, cause=job.id))
 
-    def _repeats_the_last(self, ev: WorkCall) -> bool:
-        """The same function call again, after its task has ended and with no new caller words: nothing runs twice."""
-        last = self._same_request(ev)
+    def _repeats_the_last(self, ev: WorkCall, now: float) -> bool:
+        """The same function call again, or the reply to a question handed over, after the task has ended and with no new
+        caller words: nothing runs twice."""
+        last = self._reply_task(now) or self._same_request(ev)
         if last is None or self._has_words():
             return False
         self._adopt(self._jobs[last], ev)
         self._leave_group(ev.work_id)
-        self._results.close_silently(ev.work_id, wrap.REVISED, self._runtime.now)
+        self._results.close_silently(ev.work_id, wrap.REVISED, now)
+        return True
+
+    def _repeats_the_asked(self, ev: WorkCall, now: float) -> bool:
+        """The voice calls the tool again that the caller has just said yes or no to. In the task that runs it the gateway
+        replays it; anywhere else it would be a new call with a new question."""
+        last, active = self._reply_task(now), self._ledger.active
+        if last is None or (active is not None and active.id == last and self._jobs[last].kind == "tool"):
+            return False
+        key = self._gateway._entry(last, 0, "voice", ev.tool or "", ev.arguments, "").call.idempotency_key
+        if all(action.key != key for action in self._ledger.get(last).actions):
+            return False                                   # another tool, or other arguments: the next step, not a repeat
+        self._adopt(self._jobs[last], ev)
+        self._results.close_silently(ev.work_id, wrap.REVISED, now)
+        group = self._groups.get(ev.work_id)
+        if group is not None:
+            self._try_group(group, now)
+        return True
+
+    def _reply_task(self, now: float) -> str | None:
+        """The task whose question took the newest caller words, while the caller has said nothing since."""
+        replied = self._replied
+        if replied is None or not self._still_the_reply(replied):
+            return None
+        heard = now - self._runtime.floor().caller_quiet_s     # caller audio whose words we may never get
+        return replied.task_id if heard <= replied.until + _TRAILING_S else None
+
+    def _still_the_reply(self, replied: _Replied) -> bool:
+        newest = max((turn.started_at for turn in self._runtime.view().turns if turn.who == "caller"), default=float("inf"))
+        return self._words <= replied.words and newest <= replied.until
+
+    def _ends_the_reply(self, replied: _Replied, text: str, now: float) -> bool:
+        """Transcripts lag: the question may close on "yes" before " please" or " go ahead" of the same turn has arrived.
+        Words that say something else are new."""
+        if not self._still_the_reply(replied) or words.correction_marker(text, self.language):
+            return False
+        verdict = words.yes_no(text, self.language)
+        if verdict != replied.kind and (verdict == "no" or words.has_content_word(text, self.language)):
+            return False
+        replied.until = now
         return True
 
     def _same_request(self, ev: WorkCall) -> str | None:
@@ -339,6 +390,9 @@ class Bridge:
             self._stopping = False                         # "stop by the shop on Friday"
             self._gateway.unblock_writes("stop_phrase")
         self._piece_at, self._words_at = started_at, now
+        if self._replied is not None and self._ends_the_reply(self._replied, text, now):
+            self._runtime.journal("late_words", {"task_id": self._replied.task_id, "text": text}, cause=self._replied.task_id)
+            return
         job = self._current()
         waiting = job is None or job.phase == "settling" or self._second is not None
         if job is not None and not waiting and not self._is_new(job, started_at, voiced):
@@ -378,11 +432,10 @@ class Bridge:
         return started_at > job.spoken_at if job.spoken_at is not None else voiced
 
     def _only_a_stop(self, text: str) -> bool:
-        said = words.normalise(text).split()
-        core = " ".join(word for word in said if word not in _FILLERS)
+        core = " ".join(word for word in words.normalise(text).split() if word not in _FILLERS)
         phrases = self._policy.stop_phrases
-        return len(said) < _STOP_WORDS and "only" in (words.stop_phrase(text, self.language, phrases),
-                                                      words.stop_phrase(core, self.language, phrases) if core else "none")
+        return "only" in (words.stop_phrase(text, self.language, phrases),
+                          words.stop_phrase(core, self.language, phrases) if core else "none")
 
     def _new_speech(self, job: _Job, ev: WorkCall | None, now: float) -> None:
         """The table of 6.6 step 4."""
@@ -720,6 +773,8 @@ class Bridge:
         can speak at all."""
         if record.status is not TaskStatus.ASKING:
             self._asked_until = now
+            kind = self._approvals._replied
+            self._replied = _Replied(record.id, kind, self._words, now) if kind else None
         job = self._jobs.get(record.id)
         if job is None or job.phase != "running":
             return

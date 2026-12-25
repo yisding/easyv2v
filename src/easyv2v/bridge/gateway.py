@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import inspect
@@ -19,7 +20,18 @@ from easyv2v.errors import error
 from easyv2v.events import Problem, ToolDenied, ToolFinished, ToolRequested, ToolWaiting
 from easyv2v.prompts import text as wrap
 from easyv2v.session.ports import ToolDone
-from easyv2v.tools import Allow, AskCaller, Deny, Replayed, ToolCall, ToolRefused, ToolRule, ToolSpec, end_call
+from easyv2v.tools import (
+    Allow,
+    AskCaller,
+    Deny,
+    Replayed,
+    ToolCall,
+    ToolRefused,
+    ToolRule,
+    ToolSpec,
+    end_call,
+    tool_spec,
+)
 from easyv2v.types import ActionRecord, TaskStatus
 from easyv2v.view import bind_call, unbind_call
 
@@ -63,6 +75,8 @@ class _Call:
     final: Mapping[str, Any] = field(default_factory=dict)     # the arguments after the gate
     failed_before: bool = False                            # what is replayed is not a success
     parked: bool = False
+    replaced_by: _Call | None = None                       # the same call under another id, admitted before this one ran
+    lent: bool = False                                     # run() of a call it replaced ran it
     abandoned: bool = False                                # its owner ended before run() or finished()
     ended: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -282,6 +296,7 @@ class Gateway:
             if mine and not twin.started and twin in self._in_flight:
                 self._in_flight.remove(twin)               # the same call, gated twice before it ran
                 self._record(twin, "denied")
+                twin.replaced_by = entry
                 twin.ended.set()
             else:
                 await twin.ended.wait()
@@ -291,8 +306,7 @@ class Gateway:
         if done.status == "ok":
             return Replayed(done.result)
         entry.failed_before = True
-        return Replayed(f"{entry.call.name} was already started with these arguments. It ended {done.status}: "
-                        f"{done.result}. It was not run again.")
+        return Replayed(_not_again(done))
 
     async def _caller_quiet(self, entry: _Call) -> _Denial | None:
         """Step 7, the commit guard. Only the caller matters here; the voice never holds a write back."""
@@ -354,13 +368,14 @@ class Gateway:
 
     async def _ruling(self, gate: GateFn, entry: _Call) -> Allow | AskCaller | _Denial:
         """Ask the developer's code. An exception, a timeout and anything that is not a ruling deny."""
-        name, limit = entry.call.name, asyncio.timeout(entry.rule.gate_timeout_s)
+        name = entry.call.name
+        limit = None if _current_task() is None else asyncio.timeout(entry.rule.gate_timeout_s)    # it needs a task
         token = bind_call(self._runtime.call_handle(entry.call))
         try:
-            async with limit:
+            async with limit or contextlib.nullcontext():
                 ruling = await _call(gate, entry.call, self._runtime.view("tool"))
         except Exception as failure:
-            if limit.expired():
+            if limit is not None and limit.expired():
                 return _Denial("timeout", f"the approval for {name} did not come in time.")
             self._runtime.emit(Problem(code="gate_failed", message=f"the gate of {name} raised {failure!r}", fatal=False,
                                        cause=entry.call.task_id))
@@ -400,8 +415,45 @@ class Gateway:
     # ---- running ----
     async def _run(self, task_id: str, call_id: str, invoke: Callable[[], Awaitable[Any]]) -> Any:
         entry = self._calls.get((task_id, call_id))
+        if entry is not None and entry.replaced_by is not None:
+            return await self._run_twin(entry, invoke)
+        if entry is not None and entry.lent:
+            entry.lent = False
+            return await self._result_of(entry)
         if entry is None or entry.started or not self._resumed(entry):
             raise RuntimeError(f"run({call_id!r}) without an Allow from admit()")
+        return await self._start(entry, invoke)
+
+    async def _run_twin(self, entry: _Call, invoke: Callable[[], Awaitable[Any]]) -> Any:
+        """run() of a call that an equal one replaced. The tool runs once, under the newest id. If that has not begun it
+        begins here: an adapter that runs its calls in turn would otherwise wait for a run() it never gets to."""
+        twin = entry
+        while twin.replaced_by is not None:
+            twin = twin.replaced_by
+        if not twin.started and twin in self._in_flight:
+            twin.lent = True
+            await self._start(twin, invoke)
+        ok = False
+        try:
+            result = await self._result_of(twin)
+            ok = True
+        finally:
+            self._runtime.emit(ToolFinished(call_id=entry.call.id, name=entry.call.name, ok=ok, ms=0.0, replayed=True,
+                                            cause=entry.call.task_id))
+        return result
+
+    async def _result_of(self, entry: _Call) -> Any:
+        """Wait for a call that somebody else runs, and take its recorded result."""
+        await entry.ended.wait()
+        done = self._ledger.replay(entry.call.task_id, entry.call.idempotency_key)
+        if done is None:
+            raise ToolRefused(wrap.denied(f"an equal call of {entry.call.name} was not admitted."))
+        if done.status != "ok":
+            raise ToolRefused(_not_again(done))
+        return done.result
+
+    async def _start(self, entry: _Call, invoke: Callable[[], Awaitable[Any]]) -> Any:
+        call_id = entry.call.id
         entry.started, entry.asked_at = True, self._runtime.now
         if not entry.writes:
             return await self._body(entry, invoke)
@@ -504,7 +556,7 @@ class Gateway:
                 result: Any = None) -> None:
         call = entry.call
         self._ledger.upsert_action(call.task_id, ActionRecord(call.idempotency_key, call.id, call.name, call.effect, status,
-                                                              call.task_revision, entry.label, result))
+                                                              call.task_revision, entry.label, result, dict(call.arguments)))
 
     def _deny(self, call: ToolCall, denial: _Denial) -> Deny:
         self._runtime.emit(ToolDenied(call_id=call.id, name=call.name, reason=denial.reason, rule=denial.rule,
@@ -522,8 +574,8 @@ class Gateway:
                 raise error("E107", tool=fn, message=f"there is no tool {fn!r} in tools=",
                             fix=f"use {near!r}" if near else "pass the function itself to ctx.tools.call()")
             fn = self._specs[fn]
-        spec = fn if isinstance(fn, ToolSpec) else getattr(fn, "__easyv2v_tool__", None)
-        if isinstance(spec, ToolSpec):
+        spec = fn if isinstance(fn, ToolSpec) else tool_spec(fn) if hasattr(fn, "__easyv2v_tool__") else None
+        if spec is not None:
             self._specs.setdefault(spec.name, spec)
             return spec.name, spec.run
         assert not isinstance(fn, ToolSpec)
@@ -570,11 +622,17 @@ class _RunGateway:
 
 
 async def _call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Call the developer's function: async on the loop, sync in a worker thread."""
+    """Call the developer's function: async on the loop, sync in a worker thread. Outside a task nobody can wait for a
+    thread (a tripwire drives admit() from a synchronous hook), so there a sync function runs inline."""
     if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
         return await fn(*args, **kwargs)
-    result = await asyncio.to_thread(fn, *args, **kwargs)
+    result = fn(*args, **kwargs) if _current_task() is None else await asyncio.to_thread(fn, *args, **kwargs)
     return await result if inspect.isawaitable(result) else result
+
+
+def _not_again(done: ActionRecord) -> str:
+    return (f"{done.tool} was already started with these arguments. It ended {done.status}: {done.result}. "
+            "It was not run again.")
 
 
 def _current_task() -> asyncio.Task[Any] | None:

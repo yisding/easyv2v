@@ -20,7 +20,7 @@ from easyv2v.profiles import BALANCED, BridgePolicy
 from easyv2v.session.ports import ToolDone
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.steering.stages import Stage
-from easyv2v.tools import Allow, AskCaller, Deny, Replayed, ToolCall, ToolRefused, ToolRule
+from easyv2v.tools import Allow, AskCaller, Deny, Replayed, ToolCall, ToolRefused, ToolRule, tool
 from easyv2v.types import Floor, TaskStatus
 from easyv2v.view import current_call
 from tests.support.build import make_clip, make_row, make_tool
@@ -606,3 +606,96 @@ async def test_a_tool_that_ends_the_call() -> None:
     s.failure = None
     await s.tools.call("book", day="Monday")
     assert [reason for _, reason in s.runtime.ended_calls] == ["book"]
+
+
+async def test_the_record_carries_the_arguments() -> None:
+    s = Setup()
+    await s.tools.call("book", day="Friday")
+    assert s.ledger.get("t1").actions[0].arguments == {"day": "Friday"}
+    s = Setup(gate=lambda call, view: Allow({"day": "Thursday"}))
+    assert isinstance(await s.tools.admit("book", {"day": "Friday"}, "a"), Allow)
+    assert s.ledger.get("t1").actions[0].arguments == {"day": "Thursday"}
+
+
+async def test_call_takes_a_bound_method() -> None:
+    class Clinic:
+        def __init__(self, city: str) -> None:
+            self.city = city
+
+        @tool(effect="read")
+        async def look(self, name: str) -> str:
+            return f"{name} in {self.city}"
+    s = Setup()
+    assert await s.tools.call(Clinic("Bern").look, name="Ada") == "Ada in Bern"
+    assert s.gateway.effect_of("look") == "read"
+
+
+async def test_a_gate_asked_from_a_synchronous_hook() -> None:
+    """An agent that can only be stopped drives admit() one step, outside any task."""
+    loop, seen = asyncio.get_running_loop(), []
+
+    def step(gate: Any = None, **rule: Any) -> tuple[Setup, Any]:
+        s, done = Setup(gate=gate, **rule), loop.create_future()
+
+        def hook() -> None:
+            assert asyncio.current_task() is None
+            admission = s.tools.admit("book", {"day": "Friday"}, "a")
+            try:
+                admission.send(None)
+            except StopIteration as end:
+                done.set_result(end.value)
+            else:
+                admission.close()
+                done.set_result("it waits")
+        loop.call_soon(hook)
+        return s, done
+
+    def allow(call: ToolCall, view: Any) -> Allow:
+        seen.append(threading.current_thread() is threading.main_thread())
+        return Allow()
+
+    async def quick(call: ToolCall, view: Any) -> Allow:
+        return Allow()
+
+    async def waits(call: ToolCall, view: Any) -> Allow:
+        await asyncio.sleep(0)
+        return Allow()
+    s, done = step(allow)
+    assert await done == Allow() and seen == [True] and s.statuses() == ["running"]
+    assert await step(quick)[1] == Allow()
+    s, done = step(lambda call, view: Deny("over the limit"))
+    assert "over the limit" in (await done).reason and s.runtime.emitted(Problem) == []
+    s, done = step(waits)
+    assert await done == "it waits" and s.statuses() == ["denied"] and s.runtime.emitted(Problem) == []
+    s, done = step(confirm=lambda call: "Shall I?")        # the question is built inline; its answer takes a while
+    assert await done == "it waits" and len(s.caller.asked) == 1 and s.runtime.emitted(Problem) == []
+
+
+@pytest.mark.parametrize("name", ["book", "look_up"])
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a"), "together"])
+async def test_equal_calls_admitted_before_either_ran(name: str, order: Any) -> None:
+    async def both(s: Setup) -> list[Any]:
+        for id in ("a", "b"):
+            assert await s.tools.admit(name, {"day": "Friday"}, id) == Allow()
+
+        def run(id: str) -> Any:
+            return s.tools.run(id, lambda: s.specs[name].run(day="Friday"))
+        if order == "together":
+            return list(await asyncio.gather(run("a"), run("b"), return_exceptions=True))
+        results = []
+        for id in order:                                   # an adapter that runs its calls in turn must not wait for ever
+            async with asyncio.timeout(1.0):
+                results += await asyncio.gather(run(id), return_exceptions=True)
+        return results
+    s = Setup()
+    assert await both(s) == [f"{name} done"] * 2 and len(s.ran) == 1
+    finished = s.runtime.emitted(ToolFinished)
+    assert sorted((event.call_id, event.ok, event.replayed) for event in finished) == [("a", True, True), ("b", True, False)]
+    assert s.gateway.writes_in_flight() == 0 and s.statuses() == ["denied", "ok"]
+
+    s = Setup()
+    s.failure = RuntimeError("line dropped")
+    results = await both(s)
+    assert len(s.ran) == 1 and all(isinstance(item, Exception) for item in results)
+    refused = [item for item in results if isinstance(item, ToolRefused)]
+    assert refused and "It was not run again." in refused[0].reason

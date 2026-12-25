@@ -504,3 +504,14 @@ def test_adapters_import_nothing_until_used() -> None:
             "print(sorted(loaded & {'agents', 'openai', 'pydantic_ai', 'pydantic', 'langchain', 'langchain_core', "
             "'langgraph'}))")
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip() == "[]"
+
+
+def test_shared_helpers_import_without_any_framework() -> None:
+    code = ("import sys\n"
+            "blocked = ('agents', 'pydantic_ai', 'langgraph', 'langchain', 'langchain_core')\n"
+            "sys.modules.update(dict.fromkeys(blocked))\n"          # None: importing it raises ImportError
+            "import easyv2v.brains._shared\n"
+            "print(sorted(name for name in sys.modules if name.startswith('easyv2v.brains.')))")
+    loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert "easyv2v.brains._shared" in loaded
+    assert not any(name in loaded for name in ("openai_agents", "pydantic_ai", "langgraph"))

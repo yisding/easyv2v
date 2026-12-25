@@ -60,7 +60,8 @@ class Call:
             return
         self._attempts = 1
         if isinstance(greeting, str):              # what to say, in the voice's own words
-            self._greeting = core.issue(GreetingLine(greeting, key="greeting", expect=any_speech(), source="runtime"))
+            enough = any_speech(min_words=min(3, max(1, len(greeting.split()))))
+            self._greeting = core.issue(GreetingLine(greeting, key="greeting", expect=enough, source="runtime"))
             core.arm("call:greeting", core.parts.row.behaviour.greeting_deadline_s.value)
         else:
             line = Say(greeting) if isinstance(greeting, Clip) else greeting

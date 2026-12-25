@@ -12,10 +12,14 @@ from pathlib import Path
 
 import pytest
 
+from easyv2v.audio.formats import AudioFormat
 from easyv2v.errors import EasyV2VError, error
 from easyv2v.models.capabilities import Behaviour
+from easyv2v.models.gemini_bidi import GeminiLive
 from easyv2v.models.table import model_row
+from easyv2v.profiles import Limits
 from easyv2v.session.session import Session
+from easyv2v.steering.stages import Stage
 from easyv2v.testing import ScriptedVoiceModel, on_start, vox
 from easyv2v.testing.loop import VirtualTimeLoop
 from easyv2v.transports.memory import PCM24, MemoryTransport
@@ -231,6 +235,37 @@ async def test_context_counts_sessions_and_hears_energy(tmp_path: Path) -> None:
         await context.session()
     await context.aclose()
     assert list(tmp_path.iterdir()) == []                              # a dry run keeps no journal and no audio
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_context_passes_every_option_to_a_session_that_is_not_started(tmp_path: Path, dry_run: bool) -> None:
+    context = runner.RunContext(LIVE, dry_run=dry_run, folder=tmp_path)
+    line, limits, own = MemoryTransport(), Limits(idle_close_s=7.0), GeminiLive(api_key="test")     # a VoiceModel, not a name
+
+    async def agent(request: str) -> str:
+        return "done"
+    session = await context.session(model=own, transport=line, limits=limits, agent=agent, behaviour={"vad_prefix_ms": 300},
+                                    stages=[Stage("talk", "Be brief.")])
+    assert session._transport is line and session._core.shell.limits is limits and session._agent_info is not None
+    assert session.row.behaviour.vad_prefix_ms.value == 300 and [stage.name for stage in session._core.shell.stages] == ["talk"]
+    assert context.measured_model == own.name == "gemini/gemini-live-1"
+    assert (session.journal_path is None) is dry_run and (session._resolved.model is own) is not dry_run
+    if dry_run:
+        await session.start()                                          # E408 if the context had started it
+    await session.stop()
+    await context.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_caller_audio_is_pcm16_at_24_khz(tmp_path: Path) -> None:
+    text = "Is Friday afternoon free?"
+    dry, live = (runner.RunContext(LIVE, dry_run=dry, folder=tmp_path) for dry in (True, False))
+    live._speech = CallerSpeech(tmp_path, "a voice", lambda line: Session(
+        model=ScriptedVoiceModel(), transport=line, instructions=READER, journal=False))
+    for context in (dry, live):
+        assert vox.decode(await context.caller_audio(text), AudioFormat("pcm16", 24_000)) == vox.decode(vox.encode(text, PCM24), PCM24)
+        await context.aclose()
 
 
 async def test_live_sessions_keep_their_journals(tmp_path: Path) -> None:

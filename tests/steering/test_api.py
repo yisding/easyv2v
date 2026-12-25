@@ -13,7 +13,7 @@ from easyv2v.profiles import BALANCED, Profile
 from easyv2v.session.ports import AppCommand, Issued
 from easyv2v.steering import planner
 from easyv2v.steering.api import Steering
-from easyv2v.steering.directives import Correct, Directive, Guide, Note, Say, Silence, Tell
+from easyv2v.steering.directives import AnswerLine, Correct, Directive, Guide, Note, Say, Silence, Tell
 from easyv2v.steering.planner import PlanContext
 from easyv2v.steering.receipts import Plan, Receipt, ReceiptBook, ReceiptState, Route
 from easyv2v.types import LatencyClass, LatencyCost, Strength
@@ -150,6 +150,19 @@ def test_closed_session_refuses_with_e408() -> None:
     desk.steer.closed = True
     assert desk.steer.note("x").state is ReceiptState.REFUSED
     assert desk.opened[0].plan.refusal == "EASYV2V_E408" and desk.runtime.posted == []
+
+
+def test_an_owed_answer_passes_while_closed() -> None:
+    desk = Desk()
+    desk.steer.closed = True
+    owed = desk.steer.issue(AnswerLine("[task t1 - done] It is booked.", work_id="d1"))
+    assert owed.state is not ReceiptState.REFUSED
+    assert desk.runtime.posted == [Issued(at=100.0, receipt_id=owed.id)]
+    refused = desk.steer.issue(Tell("We close at five."))
+    assert refused.state is ReceiptState.REFUSED and refused.plan.refusal == "EASYV2V_E408"
+    desk.runtime.on_loop = False                                      # an open receipt always reaches the book
+    owed = desk.steer.issue(AnswerLine("[task t2 - done] It is booked.", work_id="d2"))
+    assert owed.state is not ReceiptState.REFUSED and desk.runtime.posted[-1].args["receipt"] is owed  # type: ignore[union-attr]
 
 
 def test_a_verb_on_another_thread_hands_its_receipt_to_the_loop() -> None:

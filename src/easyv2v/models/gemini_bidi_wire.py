@@ -25,19 +25,18 @@ Frame = dict[str, Any]
 
 def setup_frame(setup: SessionSetup, row: ModelRow) -> Frame:
     """The first frame. Nothing that this model rejects can be produced here, except through `extra`."""
-    behaviour = row.behaviour
     generation: Frame = {"responseModalities": ["AUDIO"]}
     if setup.voice is not None:
         generation["speechConfig"] = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": setup.voice}}}
     if setup.thinking_level is not None:
         generation["thinkingConfig"] = {"thinkingLevel": setup.thinking_level.upper()}
     vad: Frame = {"disabled": False}
-    if behaviour.vad_sensitivity.value is not None:
-        start, end = behaviour.vad_sensitivity.value
+    if setup.vad_sensitivity is not None:
+        start, end = setup.vad_sensitivity
         vad["startOfSpeechSensitivity"] = f"START_SENSITIVITY_{start}"
         vad["endOfSpeechSensitivity"] = f"END_SENSITIVITY_{end}"
-    if behaviour.vad_prefix_ms.value is not None:
-        vad["prefixPaddingMs"] = behaviour.vad_prefix_ms.value
+    if setup.vad_prefix_ms is not None:
+        vad["prefixPaddingMs"] = setup.vad_prefix_ms
     if setup.end_silence_ms is not None:
         vad["silenceDurationMs"] = setup.end_silence_ms
     body: Frame = {

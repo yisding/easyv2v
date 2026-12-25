@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import fields as fields_of, replace
+from dataclasses import fields as fields_of
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +18,6 @@ from easyv2v.types import TaskStatus, Told
 
 if TYPE_CHECKING:
     from easyv2v.events import Event
-    from easyv2v.types import TaskRecord
 
 Subject = Any
 
@@ -41,17 +40,6 @@ def _records(subject: Subject) -> list[Mapping[str, Any]] | None:
 
 def _report(subject: Subject) -> SessionReport:
     return subject if isinstance(subject, SessionReport) else report_from(_records(subject) or ())
-
-
-def _tasks(subject: Subject) -> list[TaskRecord]:
-    """The tasks of the report. `told` is what the journal said last: a task_changed record or an answer_told record."""
-    told: dict[str, str] = {}
-    for record in _records(subject) or ():
-        if record["name"] == "task_changed":
-            told[record["data"]["task"]["id"]] = record["data"]["task"]["told"]
-        elif record["name"] == "answer_told":
-            told[record["data"]["task_id"]] = record["data"]["told"]
-    return [replace(task, told=Told(told[task.id])) if task.id in told else task for task in _report(subject).tasks]
 
 
 def _named(subject: Subject, name: str) -> list[Mapping[str, Any]]:
@@ -120,7 +108,7 @@ def assert_task(subject: Subject, task_id: str | None = None, *, origin: str | N
     """At least one task is like this, in its latest state."""
     wanted = {"id": task_id, "origin": origin, "revision": revision, "status": status, "told": told}
     wanted = {key: value for key, value in wanted.items() if value is not None}
-    tasks = _tasks(subject)
+    tasks = _report(subject).tasks
     assert any(all(getattr(task, key) == value for key, value in wanted.items()) for task in tasks), (
         f"no task with {wanted}. All: "
         f"{[(task.id, task.origin, task.revision, str(task.status), str(task.told)) for task in tasks]}")
@@ -185,7 +173,7 @@ def assert_every_handoff_answered(subject: Subject) -> None:
 
 def assert_every_answer_told(subject: Subject) -> None:
     """Every answer was heard, or kept silent on purpose. Passes when there was no answer."""
-    lost = [(task.id, str(task.told), task.answer) for task in _tasks(subject)
+    lost = [(task.id, str(task.told), task.answer) for task in _report(subject).tasks
             if task.answer is not None and task.status is not TaskStatus.STOPPED and task.told not in (Told.HEARD, Told.SILENT)]
     assert not lost, f"answers the caller never heard: {lost}"
 

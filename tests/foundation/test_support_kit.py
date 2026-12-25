@@ -276,8 +276,11 @@ async def test_stub_model_is_fed_by_hand() -> None:
     link.drop("gone", last_op_id="op_1")
     with pytest.raises(AssertionError):
         link.feed(p.ModelIdle(True))
+    link.submit(p.RequestSpeech("op_3", "written to a dead link"))      # recorded, and never acknowledged
+    assert link.ops[-1].op_id == "op_3"
     events = [event async for event in link.events()]
     assert events[0] == p.OpAcked("op_1") and isinstance(events[-1], p.Disconnected)
+    assert events[-1].resumable                             # only an adapter that must not reuse its handle says False
     audio = b"".join(event.pcm for event in events if isinstance(event, p.AudioOut))
     assert vox.decode(audio, PCM24) == "we open at nine"
     model.fail_connect.append(OSError("refused"))
@@ -343,6 +346,8 @@ def test_builders_make_valid_objects() -> None:
     for floor in Floor:
         assert make_floor(floor).floor is floor
     assert make_floor(Floor.VOICE).voice_audible and make_floor(Floor.CALLER).caller_talking
+    assert make_floor(Floor.VOICE).voice_heard_at is None and make_floor(voice_heard_at=2.5).voice_heard_at == 2.5
+    assert make_action("x").arguments == {} and make_brain_task().addendum == ""
     now = make_view(caller("two slots?", 1.0), assistant("Yes, nine", 2.0, unheard="or ten"), tools_done=frozenset({"book"}))
     assert now.revision == 1 and now.last_caller == "two slots?" and now.last_assistant == "Yes, nine" and now.did("book")
     assert now.transcript(1) == "Assistant: Yes, nine [not heard: or ten]"

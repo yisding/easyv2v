@@ -9,6 +9,7 @@ from typing import Any
 from easyv2v.brains.protocol import BrainTask
 from easyv2v.bridge.request import RequestBuilder
 from easyv2v.profiles import BridgePolicy
+from easyv2v.prompts import text as wrap
 from easyv2v.steering.directives import Note
 from easyv2v.steering.stages import StageMachine
 from easyv2v.types import TaskRecord, TaskStatus, Told
@@ -114,3 +115,13 @@ def test_every_word_is_requested_once() -> None:
             if chance.random() < 0.6:
                 turns.append(assistant("Done.", said + 0.5))
         assert asked == [f"w{index + 1}" for index in range(said)], seed
+
+
+def test_the_voice_addendum_follows_the_policy() -> None:
+    def addendum(policy: BridgePolicy) -> str | None:
+        requests = RequestBuilder(policy)
+        requests.language = "de"
+        return _build(requests, _record(), make_view(caller("Hello.", 1))).addendum
+    assert addendum(BridgePolicy(agent_addendum=None)) is None
+    assert addendum(BridgePolicy(agent_addendum="Be brief.")) == "Be brief."
+    assert addendum(BridgePolicy()) == wrap.agent_addendum("de") != ""

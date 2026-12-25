@@ -14,12 +14,12 @@ from easyv2v.brains.protocol import Question, Reply, ToolControl
 from easyv2v.bridge.approvals import Approvals
 from easyv2v.bridge.gateway import Gateway
 from easyv2v.bridge.ledger import TaskLedger
-from easyv2v.errors import EasyV2VError
-from easyv2v.events import ToolWaiting
+from easyv2v.errors import EasyV2VError, error
+from easyv2v.events import Problem, ToolWaiting
 from easyv2v.profiles import BALANCED, BridgePolicy
 from easyv2v.steering.stages import StageMachine
 from easyv2v.testing.brain import Ask, Call
-from easyv2v.tools import Allow, Replayed, ToolSpec
+from easyv2v.tools import Allow, Deny, Replayed, ToolCall, ToolRule, ToolSpec
 from easyv2v.types import Floor, TaskStatus
 from easyv2v.view import bind_call, current_call, unbind_call
 from tests.contract.brain_contract import BrainContract, Desk, context, run
@@ -117,7 +117,6 @@ class TestGraphWithTripwire(BrainContract):
         return self.model.seen()
 
 
-@pytest.mark.filterwarnings("ignore:.*W105")
 class TestGraphWithoutCheckpointer(BrainContract):
     def make_brain(self, tools: Sequence[ToolSpec], *, needs_approval: Sequence[str] = (),
                    script: Sequence[Any] = ()) -> Brain:
@@ -147,7 +146,7 @@ class Waiting(FakeBrainContext):
         return await asyncio.Future()
 
 
-def over_the_real_gateway(*, caller_quiet_s: float = 5.0) -> tuple[FakeBrainContext, TaskLedger, Gateway]:
+def over_the_real_gateway(*, caller_quiet_s: float = 5.0, rules: Mapping[str, ToolRule] | None = None) -> tuple[FakeBrainContext, TaskLedger, Gateway]:
     """A context whose tools are the real Gateway's, for the one running task t1 of a real ledger."""
     runtime = FakeRuntime()
     runtime.set_floor(Floor.QUIET, caller_quiet_s=caller_quiet_s)
@@ -156,7 +155,7 @@ def over_the_real_gateway(*, caller_quiet_s: float = 5.0) -> tuple[FakeBrainCont
         task = ledger.open("book Friday", origin="handoff", provider_id=None, stage_rev=0)
         ledger.set_status(task.id, TaskStatus.RUNNING)
         stages = double(StageMachine, allows=lambda *_: None, current=None, revision=0)
-        gateway = Gateway(ledger, stages, {}, {}, make_row(), BALANCED, BridgePolicy(), double(Approvals), None, runtime)
+        gateway = Gateway(ledger, stages, rules or {}, {}, make_row(), BALANCED, BridgePolicy(), double(Approvals), None, runtime)
         tools = gateway.for_task(task.id, task.revision)
     except NotImplementedError:
         pytest.skip("the bridge is not written yet")
@@ -350,6 +349,34 @@ async def test_a_tripwire_graph_cannot_wait_for_the_caller_to_finish() -> None:
     assert (running.done(), desk.started) == (False, [])
     gateway.on_floor(ctx._runtime.set_floor(Floor.QUIET, caller_quiet_s=0.8), ctx._runtime.now)
     assert ((await running).text, desk.booked, recorded(ledger)) == ("Booked.", ["Friday"], [("book", "ok")])
+
+
+async def test_a_synchronous_gate_decides_for_a_tripwire_tool_in_a_synchronous_node() -> None:
+    ran: list[str] = []
+
+    @lc_tools.tool
+    def book(day: str) -> str:
+        """Book a day."""
+        ran.append(day)
+        return f"booked {day}"
+
+    def direct(state: Any) -> Any:                         # in a worker thread, so admit() is driven outside any task
+        return {"messages": [core.AIMessage(content=book.invoke({"day": "Friday"}))]}
+
+    async def slow(call: ToolCall, view: Any) -> Allow:
+        await asyncio.sleep(0)
+        return Allow()
+    gates: list[tuple[Any, str, str, list[str], str]] = [
+        (lambda call, view: Allow(), "done", "booked Friday", ["Friday"], "ok"),
+        (lambda call, view: Deny("Mondays only."), "failed", "Mondays only.", [], "denied"),
+        (slow, "failed", "cannot wait", [], "denied")]
+    for gate, status, told, days, outcome in gates:
+        ran.clear()
+        ctx, ledger, _ = over_the_real_gateway(rules={"book": ToolRule(gate=gate)})
+        answer = await answer_of(one_node(direct, saver=memory.InMemorySaver()), ctx)
+        assert (answer.status, ran, recorded(ledger)) == (status, days, [("book", outcome)])
+        assert told in answer.text
+        assert not ctx._runtime.emitted(Problem)
 
 
 # ---- pauses ----------------------------------------------------------------------------------------------
@@ -559,9 +586,12 @@ async def test_langgraph_cancel_forks_from_pre_run_checkpoint() -> None:
 async def test_langgraph_no_checkpointer_window_mode_and_w105() -> None:
     model = scripted("One.", "Two.")
     graph = make_graph(model, [])
-    with pytest.warns(UserWarning, match="W105"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                     # a note for the session to show; the adapter prints nothing
         brain = LangGraph(graph, window=1)
     assert (brain.info.memory, brain.info.asks) == ("window", False)
+    assert brain.info.notes == (f"W105: {error('W105').message}",)
+    assert LangGraph(make_graph(model, [], saver=memory.InMemorySaver())).info.notes == ()
     thread = await brain.open("c1")
     for _ in range(2):
         await run(thread, make_brain_task(transcript=(caller("alpha"), assistant("bravo"))), FakeBrainContext())
@@ -569,7 +599,8 @@ async def test_langgraph_no_checkpointer_window_mode_and_w105() -> None:
         assert ("alpha" in text, "bravo" in text) == (False, True)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        LangGraph(graph, memory="window")                  # chosen, so nothing to warn about
+        chosen = LangGraph(graph, memory="window")         # so there is nothing to warn about
+    assert chosen.info.notes == ()
 
     async def pick(state: Any) -> Any:
         lg_types.interrupt({"ask": "Which size?"})
@@ -614,7 +645,7 @@ async def test_langchain_runnable_window_memory() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         brain = LangGraph(model, window=1)
-    assert brain.info.memory == "window"
+    assert (brain.info.memory, brain.info.notes) == ("window", ())
     thread = await brain.open("c1")
     for expected in ("Hello.", "Hello again."):
         answer = await run(thread, make_brain_task(transcript=(caller("alpha"), assistant("bravo"))), FakeBrainContext())

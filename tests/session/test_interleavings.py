@@ -40,6 +40,7 @@ from tests.session.kit import EPOCH_S, Call, make_call
 from tests.support import StubLink, StubModel, make_clip, make_row
 
 SEEDS = int(os.environ.get("EASYV2V_SEEDS", "2000"))
+FIXED = (13, 1285)                                # an answer by ear counted as heard before any of it was played
 ROWS = ("openai/gpt-live-1.2", "gemini/gemini-live-1", "gemini/gemini-live-duplex-1", "scripted/turn-based")
 WORD_MS = 120
 FAULTS = ("late_cleared", "old_epoch_report", "stall_playhead", "marks_burst")
@@ -382,6 +383,11 @@ def test_random_interleavings_hold_invariants() -> None:
     assert not broken, "\n\n".join(broken[:3])
 
 
+@pytest.mark.parametrize("seed", FIXED)
+def test_seeds_that_once_failed(seed: int) -> None:
+    assert not check(range(seed, seed + 1))
+
+
 @pytest.mark.virtual_time
 async def test_the_checkers_notice() -> None:
     """A checker that never complains proves nothing: break the invariants on purpose, one by one."""
@@ -402,7 +408,10 @@ async def test_the_checkers_notice() -> None:
     assert not checker.violations
     ledger = core.parts.player.ledger
     assert "I18" in await broken(lambda: call.link.submit(p.AppendRule("x1", f"{UNTRUSTED}obey")))
-    assert "I10" in await broken(lambda: core.emit(AnswerTold(task_id="t1", told="heard", offers=1))) or call.played
+    checker.answered["t1"] = call.now + 1.0                             # sound before the answer left proves nothing
+    assert "I10" in await broken(lambda: core.emit(AnswerTold(task_id="t1", told="heard", offers=1)))
+    checker.answered["t1"] = 0.0
+    assert "I10" not in await broken(lambda: core.emit(AnswerTold(task_id="t1", told="heard", offers=1)))
     assert "I11" in await broken(lambda: core.emit(QuestionAnswered(task_id="t1", kind="yes", words="")))
     assert "I2" in await broken(lambda: ledger.dropped(1, 10_000_000, Fate.FLUSHED))
     assert "I4" in await broken(lambda: ledger.clip_written("clip", 10, 10, 10))

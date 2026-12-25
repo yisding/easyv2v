@@ -55,7 +55,7 @@ class Director(Protocol):
 
 
 DirectorFn = Callable[[ConversationView], Action | Sequence[Action] | None | Awaitable[Action | Sequence[Action] | None]]
-DirectorLike = Director | DirectorFn              # anything accepted as a director: an object with review(), or a function
+DirectorLike = Director | DirectorFn | type[Director]   # an object with review(), a function, or a class: one object per call
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -301,6 +301,8 @@ class Oversight:
         self._profile, self._policy, self._language, self._runtime = profile, policy, language, runtime
         self._directors: dict[str, _Director] = {}
         for item in directors:
+            if isinstance(item, type):
+                item = item()
             fn = getattr(item, "review", item)
             if not callable(fn):
                 raise error("E101", message=f"a director is a function of the view or an object with review(), "
@@ -584,13 +586,13 @@ class Oversight:
 
     def _run_inline(self, code: _Inline, argument: object) -> object:
         """Call on the audio loop, timed. A failure comes back as the result."""
-        started = _clock.wall()
+        started = _clock.perf()
         with self._bound():
             try:
                 result = code.fn(argument)
             except Exception as failure:
                 result = failure
-        if _clock.wall() - started > _SLOW_S:
+        if _clock.perf() - started > _SLOW_S:
             code.slow += 1
             if code.demoted:
                 self._problem("slow_inline_check", code.name)

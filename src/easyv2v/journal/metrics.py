@@ -6,7 +6,7 @@ import math
 import textwrap
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -116,7 +116,7 @@ class _Call:
             self.named.setdefault(record["name"], []).append((float(record["t"]), record["data"], record.get("cause")))
         self._origin = float(self.first("header").get("loop_origin") or 0.0)
         self.receipts, self.issued = self._read_receipts()
-        self.task_log = [(t, _record(TaskRecord, data["task"])) for t, data, _ in self.of("task_changed")]
+        self.task_log = self._read_tasks()
         self.tasks = list({task.id: task for _, task in self.task_log}.values())
         self.exchanges: list[_Exchange] = []
         self.unanswered = 0                              # caller utterances that nothing was said to
@@ -149,6 +149,22 @@ class _Call:
             if name == "directive_issued" or receipt.id not in issued:
                 issued[receipt.id] = t
         return list(latest.values()), issued
+
+    def _read_tasks(self) -> list[tuple[float, TaskRecord]]:
+        """Every state of every task, in order. An answer_told record moves `told` and `offers` without a task_changed."""
+        log: list[tuple[float, TaskRecord]] = []
+        latest: dict[str, TaskRecord] = {}
+        for record in self.records:
+            data = record["data"]
+            if record["name"] == "task_changed":
+                task = _record(TaskRecord, data["task"])
+            elif record["name"] == "answer_told" and data["task_id"] in latest:
+                task = replace(latest[data["task_id"]], told=Told(data["told"]), offers=data["offers"])
+            else:
+                continue
+            latest[task.id] = task
+            log.append((float(record["t"]), task))
+        return log
 
     def directives(self) -> list[tuple[float, str, Mapping[str, Any]]]:
         return [(float(record["t"]), record["name"], record["data"]) for record in self.records
@@ -385,7 +401,7 @@ def _handoffs(call: _Call) -> HandoffReport:
         adopted=len(call.of("handoff_adopted")), delegated_share=delegated / len(caller) if caller else None,
         recovery_missed=sum(_uncovered(call, t, caller) for t in claims) + _repeated(call, caller),
         answers=sum(task.answer is not None for task in call.tasks), unheard=len(unheard),
-        reoffered=sum(task.offers >= 2 for task in call.tasks),
+        reoffered=sum(any(state.offers >= 2 for state in states) for states in history.values()),      # of any revision
         gave_up=sum(task.told is Told.GAVE_UP for task in call.tasks), status_reoffered=_second_status(call),
         superseded=sum(any(new.revision > old.revision and new.status not in (TaskStatus.STOPPING, TaskStatus.STOPPED)
                            for old, new in pairwise(states)) for states in history.values()),
@@ -423,7 +439,7 @@ def _repeated(call: _Call, caller: Sequence[tuple[float, str]]) -> int:
     for later in range(1, len(words)):
         for earlier in range(max(0, later - 2), later):
             common = words[later] & words[earlier]
-            covered = any(caller[earlier][0] - 2.0 <= t < caller[later][0] for t, _ in call.task_log)
+            covered = any(caller[earlier][0] - 2.0 <= t < caller[later][0] for t, _, _ in call.of("task_changed"))
             if len(common) >= 2 and len(common) >= 0.6 * min(len(words[later]), len(words[earlier])) and not covered:
                 count += 1
                 break

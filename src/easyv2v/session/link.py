@@ -35,6 +35,7 @@ from easyv2v.session.ports import FromModel, LinkChanged
 from easyv2v.steering.delivery import Pending
 from easyv2v.steering.directives import IdleLine, Kind, ReofferLine, StateCard, kind_of
 from easyv2v.steering.receipts import Evidence, EvidenceKind, ReceiptState
+from easyv2v.steering.store import card_tag
 from easyv2v.text import estimate_tokens
 from easyv2v.types import Strength
 
@@ -517,6 +518,8 @@ class LinkSupervisor:
         if self._closing:
             return
         self._lost_at = now
+        if not ev.resumable:                             # the old session is broken: the next one is new
+            self._token = None
         if ev.last_op_id is not None:                    # our own message broke the connection: never send it again
             receipt_id = self._parts.receipts.by_op(ev.last_op_id)
             if receipt_id is not None:
@@ -654,12 +657,19 @@ class LinkSupervisor:
         """Every session, the first and each later one, is built here from the desired state."""
         caps = self._caps
         heard = tuple(turn for turn in desired.heard if turn.text)
-        kept = _newest(heard, None if caps.seed_form == "note" else caps.seed_max_messages, caps.seed_max_tokens)
+        state = [] if first else [part for part in (
+            self._parts.store.state_card(desired), LINE_DROPPED if dropped else "", NO_GREETING) if part]
+        most, max_tokens = None if caps.seed_form == "note" else caps.seed_max_messages, caps.seed_max_tokens
+        last: tuple[SeedTurn, ...] = ()
+        if state and caps.seed_form == "turns" and "app" in caps.seed_roles:     # the state ends the seed, within its limits
+            last = (SeedTurn("app", card_tag(self._runtime.tag) + " ".join(state)),)
+            most = None if most is None else most - 1
+            max_tokens = None if max_tokens is None else max_tokens - estimate_tokens(last[0].text)
+        kept = _newest(heard, most, max_tokens)
         history = kept if caps.seed_form == "note" else ()
         instructions = self._instructions(desired, greeting=self._greeting if first else None, history=history)
-        if not first:
-            parts = [instructions, self._parts.store.state_card(desired), LINE_DROPPED if dropped else "", NO_GREETING]
-            instructions = "\n\n".join(part for part in parts if part)
+        if state and not last:
+            instructions = "\n\n".join([instructions, *state])
         seed: tuple[SeedTurn, ...]
         if caps.seed_form == "note":                     # the history is in the instructions; one labelled turn points at it
             seed = (SeedTurn("caller", wrappers.note(self._runtime.tag, [
@@ -667,9 +677,9 @@ class LinkSupervisor:
         else:
             seed = tuple(SeedTurn(turn.who if turn.who in caps.seed_roles else "assistant",
                                   turn.text + (" [interrupted]" if turn.interrupted and turn.who != "caller" else ""))
-                         for turn in kept)
+                         for turn in kept) + last
         return self._resolved.setup(instructions=instructions, seed=seed, tools=desired.tools, has_agent=self._has_agent,
-                                    voice=self._voice, resume_token=token, extra=self._extra)
+                                    voice=self._voice, resume_token=token, extra=self._extra, language=desired.language)
 
     def _instructions(self, desired: DesiredState, *, greeting: str | None = None, history: tuple[Turn, ...] = ()) -> str:
         return compose(desired, self._resolved.row, tag=self._runtime.tag, has_agent=self._has_agent, greeting=greeting,

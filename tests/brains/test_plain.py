@@ -14,7 +14,7 @@ from easyv2v.brains.plain import ChatReply, ChatToolCall, PlainBrain, text_answe
 from easyv2v.brains.protocol import Answer, BrainContext, BrainTask, Progress, Question
 from easyv2v.errors import EasyV2VError
 from easyv2v.testing.brain import Ask, Call, ScriptedBrain, Wait
-from easyv2v.tools import Allow, Deny, ToolRefused, ToolSpec
+from easyv2v.tools import Allow, Deny, ToolRefused, ToolSpec, tool
 from tests.contract.brain_contract import BrainContract, Desk, context, run
 from tests.support.brain import FakeBrainContext
 from tests.support.build import assistant, caller, make_brain_task
@@ -330,3 +330,19 @@ def test_plain_brain_describes_itself() -> None:
     info = PlainBrain(receptionist).info
     assert (info.name, info.memory, info.steer, info.asks) == ("receptionist", "none", False, False)
     assert info.ungated and info.tool_list is None
+
+
+def test_tool_loop_shows_its_specs() -> None:
+    @tool(effect="read", when="they ask for a time")
+    async def look_up(day: str) -> str:
+        return day
+
+    async def chat(messages: list[dict[str, Any]], schemas: list[dict[str, Any]]) -> ChatReply:
+        return ChatReply("ok")
+    for brain in (tool_loop(chat, tools=[look_up]), stateless(tool_loop(chat, tools=[look_up]))):
+        (spec,) = getattr(brain, "tool_specs", ())
+        assert (spec.name, spec.rule.effect, spec.rule.when) == ("look_up", "read", "they ask for a time")
+
+    async def receptionist(request: str) -> str:
+        return ""
+    assert not hasattr(PlainBrain(receptionist), "tool_specs")

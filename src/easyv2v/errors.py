@@ -79,7 +79,8 @@ _REGISTRY: Mapping[str, _Entry] = {code: _Entry(*texts) for code, texts in {
              "correct the stage that is named; write lists as lists: tools=[\"book_slot\"], exits=[\"wrap_up\"]"),
     "E112": ("a live per-call object was given where a reusable spec is needed",
              "One app serves many calls, so a session, thread or connection of a single call cannot be shared.",
-             "pass a factory that builds the object per call, for example session_factory=lambda cid: ..."),
+             "pass a factory that builds the object per call, for example session_factory=lambda cid: ...; for a "
+             "director or monitor pass the class itself (directors=[MyDirector])"),
     "E113": ("current_call() was used outside a call",
              "The handle exists only inside a tool, gate, agent run or callback. A thread you start yourself does not "
              "inherit it; asyncio.to_thread does.",
@@ -192,6 +193,10 @@ _REGISTRY: Mapping[str, _Entry] = {code: _Entry(*texts) for code, texts in {
     "W110": ("a hold-mode monitor only observes under this profile",
              "The profile never holds audio back, so the monitor reports but cannot stop a sentence before it is heard.",
              "use profile=\"balanced\" or \"strict\", or give the monitor mode=\"observe\""),
+    "W111": ("no phrase table for this language",
+             "The phrase checks (stop words, yes/no, promises, claims, status questions, farewells) are off, every "
+             "spoken confirmation is taken as a no, and `conveys` uses numbers and names only.",
+             "use language=\"en\", or pass BridgePolicy(stop_phrases=...) and decide approvals with ToolRule.gate"),
 }.items()}
 
 

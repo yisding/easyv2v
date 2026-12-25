@@ -717,7 +717,7 @@ The framework extras are pointless if you already have the framework; imports ha
 | File | Lines | Purpose |
 |---|---|---|
 | `__init__.py` | 100 | PEP 562 lazy exports from a data-only name table; `__version__`; pinned by a snapshot test |
-| `_clock.py` | 40 | `now()` = running loop time; `wall()` = epoch seconds; `IdSource` (deterministic, thread-safe counters). The only module that may read a clock |
+| `_clock.py` | 40 | `now()` = running loop time; `wall()` = epoch seconds; `perf()` = monotonic real seconds; `IdSource` (deterministic, thread-safe counters). The only module that may read a clock |
 | `errors.py` | 210 | Code registry, `EasyV2VError`, `Issue`, every E/W code with cause and fix |
 | `types.py` | 130 | `Strength`, `LatencyClass`, `LatencyCost`, `Grade`, `Confidence`, `Floor`, `FloorState`, `Turn`, `TaskStatus`, `Told`, `ActionRecord`, `TaskRecord` |
 | `text.py` | 230 | Normalising, key words, word error rate, token estimate, sentence split, language names; per-language stop, status-question, yes/no, promise, claim, correction, farewell and backchannel phrase tables; the pure phrase detectors |
@@ -793,13 +793,14 @@ The framework extras are pointless if you already have the framework; imports ha
 | `bridge/approvals.py` | 170 | Questions to the caller: ask, make sure it was heard with its values, read the reply, fail closed |
 | `bridge/gateway.py` | 230 | `Gateway`: admission pipeline, commit guard, shielded writes, idempotency records |
 
-**brains/: 970 lines**
+**brains/: 1,080 lines**
 
 | File | Lines | Purpose |
 |---|---|---|
 | `brains/protocol.py` | 190 | `Brain`, `BrainThread`, `BrainTask`, `BrainContext`, `ToolGateway`, `BrainEvent`, `BrainInfo`, `Question`, `Reply`; thin `adapt_agent` and `register_brain` |
 | `brains/detect.py` | 100 | Ordered lazy detection, `stateless`, helpful refusals |
 | `brains/plain.py` | 140 | Callables and async generators; window memory; `tool_loop` over the developer's own chat function |
+| `brains/_shared.py` | 110 | Private helpers of the three framework adapters: the request text, per-call deps, approval and refusal mapping, the answer of a framework run |
 | `brains/openai_agents.py` | 180 | OpenAI Agents SDK: gated clone, staged session, approval resume |
 | `brains/pydantic_ai.py` | 140 | PydanticAI: gate capability, deferred-approval handler, message history, steer |
 | `brains/langgraph.py` | 220 | LangGraph threads, checkpoint fork on cancel, `interrupt()` bridge, `EasyV2VGate` middleware, tripwire; LangChain runnables |
@@ -858,7 +859,7 @@ The framework extras are pointless if you already have the framework; imports ha
 | `testing/rehearse.py` | 110 | Synchronous harness over a virtual loop, timeline on failure |
 | `testing/scenario.py` | 70 | Run a scenario N times: pass rates with intervals, graded on ledger state |
 
-**Total: 12,750 lines of library in 71 files, plus 1,260 lines of shipped test kit in 9 files: 14,010 lines in 80 files.** The library is inside the 9-13k range. With the test kit the wheel is about 1,000 lines above its top. That is deliberate and stated: the reviews showed that three budgets were not plausible (`models/table.py`, `events.py`, `testing/scripted.py`) and that the added items (shielded writes, thread hand-over, the settle split, the spoken-update re-offer, the tool loop) are needed for correctness. If the owner reads the ceiling as covering the test kit, cut in this order and no further, which brings the wheel to about 13,000: `testing/scenario.py`, `cli/replay.py --wire`, `agent_director`, the waiting clip, the Gemini probes' dry-run arms, the `init` template. Never cut `steering/`, `bridge/`, `playback/`, `session/core.py`, `models/gpt_live*.py` or `testing/scripted.py`.
+**Total: 12,860 lines of library in 72 files, plus 1,260 lines of shipped test kit in 9 files: 14,120 lines in 81 files.** The library is inside the 9-13k range. With the test kit the wheel is about 1,000 lines above its top. That is deliberate and stated: the reviews showed that three budgets were not plausible (`models/table.py`, `events.py`, `testing/scripted.py`) and that the added items (shielded writes, thread hand-over, the settle split, the spoken-update re-offer, the tool loop) are needed for correctness. If the owner reads the ceiling as covering the test kit, cut in this order and no further, which brings the wheel to about 13,000: `testing/scenario.py`, `cli/replay.py --wire`, `agent_director`, the waiting clip, the Gemini probes' dry-run arms, the `init` template. Never cut `steering/`, `bridge/`, `playback/`, `session/core.py`, `models/gpt_live*.py` or `testing/scripted.py`.
 
 The size gate for a package (section 11) is: **its total within 10% of the sum of its budgets, and no single file more than 25% over.**
 
@@ -882,7 +883,7 @@ Two measurements from the proposals support the slim core:
 | L1 contracts | in this order, each importing only L0 and the ones before it: `models/protocol`, `models/capabilities`, `transports/protocol`, `profiles`, `steering/directives`, `tools`, `view`, `brains/protocol`, `events`, `session/ports` |
 | L2 tables and engines | `models/table`, `models/socket` |
 | L3 components | `playback/*`, `steering/*` (the rest), `prompts/*`, `oversight`, `bridge/*`, `journal/*`. They never import each other at run time, with two exceptions that are pure and stateless: `prompts/text` and the value types of `steering/receipts` may be imported by any L3 module |
-| L3 adapters | `models/gpt_live*`, `models/gemini*`, `transports/{memory,local,browser,twilio,server}`, `brains/{detect,plain,openai_agents,pydantic_ai,langgraph}`. Each imports L0-L2 and its own package only, and is itself imported **only lazily by name** (from `models/table`, `brains/protocol.adapt_agent`, `app`, `testing`) |
+| L3 adapters | `models/gpt_live*`, `models/gemini*`, `transports/{memory,local,browser,twilio,server}`, `brains/{detect,plain,_shared,openai_agents,pydantic_ai,langgraph}`. Each imports L0-L2 and its own package only, and is itself imported **only lazily by name** (from `models/table`, `brains/protocol.adapt_agent`, `app`, `testing`) |
 | L4 session | `session/*` (the rest): the only place that constructs L3 components |
 | L5 surface | `app`, `cli/*`, `testing/*` |
 
@@ -904,6 +905,7 @@ Every code block in this section is contract code that WP0a ships verbatim (bodi
 # easyv2v/_clock.py
 def now() -> float: ...                     # running loop time; the only duration clock
 def wall() -> float: ...                    # epoch seconds; for display and for provider expiry times only
+def perf() -> float: ...                    # monotonic real seconds; only for timing our own synchronous code (the 5 ms rule)
 
 class IdSource:
     """Deterministic counters per prefix: "r7", "t3", "op_31". Safe to call from any thread."""
@@ -965,7 +967,9 @@ class FloorState:
     caller_quiet_s: float
     voice_quiet_s: float
     since_caller_text_s: float
-    caller_rev: int                # +1 for every non-backchannel caller utterance confirmed by a TRANSCRIPT (never by VAD alone)
+    caller_rev: int                # +1 for every non-backchannel caller transcript FRAGMENT (never by VAD alone)
+    voice_heard_at: float | None = None   # when the first voiced frame of the newest unfenced model segment was PLAYED
+                                          # (loop time); None before any. Played evidence, which voice_audible is not
 
 @dataclass(frozen=True, slots=True)
 class Turn:
@@ -1010,6 +1014,7 @@ class ActionRecord:
     revision: int                                 # task revision it was admitted under
     label: str = ""                               # truthful status label, e.g. "checking the schedule"
     result: Any = None
+    arguments: Mapping[str, Any] = field(default_factory=dict)    # as admitted, after a gate's rewrite
 
 @dataclass(frozen=True, slots=True)
 class TaskRecord:
@@ -1120,6 +1125,10 @@ class SessionSetup:
     manual_turns: bool = False
     resume_token: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)    # raw provider options, merged last and journaled
+    vad_prefix_ms: int | None = None             # the next four are filled by Resolved.setup() from the resolved row
+    vad_sensitivity: tuple[str, str] | None = None    # (start, end); None = do not send the field
+    repair_tool_names: bool = False
+    language: str | None = None                  # the session's language code ("en", "de"); None = the provider's default
     def digest(self) -> str: ...                 # sha256 of the canonical JSON; two calls with one digest ran one config
 
 # ---- operations: what the session may ask of a connection -------------------------------------------
@@ -1214,7 +1223,7 @@ class GoingAway:
     in_s: float; reason: str = ""
 @dataclass(frozen=True, slots=True)
 class ResumeToken:
-    token: str | None
+    token: str | None                            # None: this moment cannot be resumed; the last handle stays valid
 @dataclass(frozen=True, slots=True)
 class Usage:
     totals: Mapping[str, float]                  # cumulative; keep the latest, never sum
@@ -1228,6 +1237,7 @@ class Disconnected:
     retry: Literal["now", "backoff", "never"]
     usage_confirmed: bool = False
     last_op_id: str | None = None                # the op written last before a protocol-error close (1007): never resent
+    resumable: bool = True                       # False: forget the resume token; the next connection is a new session
 ModelEvent = (AudioOut | GenerationEnded | ModelIdle | Transcript | WorkCall | WorkWithdrawn | OpAcked | OpRejected
               | ContextUsage | GoingAway | ResumeToken | Usage | Notice | Disconnected)
 
@@ -1481,7 +1491,8 @@ class Resolved:
     transport_out: AudioFormat
     def setup(self, *, instructions: str, seed: tuple[SeedTurn, ...] = (), tools: tuple[ToolDecl, ...] = (),
               has_agent: bool = False, voice: str | None = None, resume_token: str | None = None,
-              extra: Mapping[str, Any] | None = None) -> SessionSetup: ...   # fills the row's values; runs model.check()
+              extra: Mapping[str, Any] | None = None, language: str | None = None) -> SessionSetup: ...
+        # fills the row's values (the VAD keys and repair_tool_names included); runs model.check()
 
 def resolve(model: VoiceModel | str, *, profile: Profile, patience: str | None = None,
             overrides: Mapping[str, Any] | None = None, transport: TransportInfo) -> Resolved: ...
@@ -1831,7 +1842,7 @@ class Player:
     # inputs
     def on_audio(self, ev: AudioOut, now: float) -> Edge | None: ...          # segments the audio; ONSET/OFFSET of *producing*
     def on_generation_ended(self, ev: GenerationEnded, now: float) -> Edge | None: ...
-    def on_transcript(self, ev: Transcript, now: float) -> None: ...
+    def on_transcript(self, ev: Transcript, now: float) -> int: ...     # the segment the piece was put in
     def on_played(self, head: Playhead) -> Cut | None: ...                    # an amended Cut when a late report moved an ended epoch's cut
     def tick(self, now: float) -> PumpReport: ...                             # every 20 ms: write while written - played < lead (this epoch)
     # control: all synchronous, all safe to call in any order
@@ -2026,7 +2037,7 @@ The internal spoken kinds (`AnswerLine`, `QuestionLine`, `StatusLine`, `Greeting
 
 **`conveys(text)`**, the default check for `tell` and agent answers, looks for the *key words* of the text: numbers (number words are normalised to digits, 0-99, per language), capitalised names, and words of five letters or more that are not in the language's stop list. At least half of them must appear in one heard utterance. If the text has no key words ("All sorted."), any heard utterance of three words or more that starts after placement counts, with `confidence=low`. It can miss a good paraphrase; the cost is one repeated line, and `expect=` replaces the rule. With no phrase table for the session's `language`, `conveys` falls back to numbers and names only and `SessionStarted` says so.
 
-Two stricter and looser relatives are used by built-in lines. **`carries(values)`** requires *every* value (numbers normalised to digits, names as written) in one heard utterance; a spoken approval question uses it over the argument values substituted into the template, so "Refund on order 42?" does not count as having asked about 4,999 cents (6.8). **`any_speech()`** accepts any heard utterance of at least three words; a `str` greeting uses it, because a greeting is paraphrased and its key words need not survive.
+Two stricter and looser relatives are used by built-in lines. **`carries(values)`** requires *every* value (numbers normalised to digits, names as written) in one heard utterance; a spoken approval question uses it over the argument values substituted into the template, so "Refund on order 42?" does not count as having asked about 4,999 cents (6.8). `conveys` and `carries` ignore a possessive ending on both sides ("Dana's office" carries "Dana"), and `carries` skips a value that has no word in it; with no value left it accepts what `conveys` accepts for a text without key words. **`any_speech()`** accepts any heard utterance of at least three words; a `str` greeting uses it, because a greeting is paraphrased and its key words need not survive.
 
 **Evidence windows.** What counts as "after placement" depends on what the row can tell us:
 
@@ -2736,7 +2747,7 @@ class Gateway:
 10 ADMITTED     the action is recorded as running. A write here is the point of no return for restarts
 ```
 
-- A denial reads: `DENIED: issue_refund is not available in stage 'verify'. It has NOT happened.` The agent can explain it, and the last sentence helps keep the voice honest.
+- A denial reads: `DENIED: {reason} It has NOT happened.` A stage refusal already ends in its own `It has NOT run.` (5.6) and is not given the second sentence: `DENIED: issue_refund is not available in stage 'verify'. It has NOT run. Continue with: ...`. The agent can explain it, and the last sentence helps keep the voice honest.
 - **Undeclared tools are treated as writes.** That is safe but slower while the caller talks, so `doctor` and the banner list undeclared tools and suggest `read_only=`.
 - **The commit guard (step 7)** exists because a correction spoken while a tool ran still booked the wrong day in 20 of 20 runs without a revision check and 0 of 20 with one (gemini-live-duplex-1, one repository). A revision alone leaves a gap of about a second between the caller's correction and the hand-off that reports it; waiting until the caller has been quiet for 700 ms closes that gap, because new caller words bump the revision as soon as their transcript arrives. The guard looks only at the **caller**: the voice's own acknowledgement must never hold a write back or cause an irreversible tool to be denied. `Gateway.on_floor`, called after every input, wakes waiting writes when `not fs.caller_talking and fs.caller_quiet_s >= 0.7`. Reads skip the guard, so lookups can start while the caller is still talking. It delays a write, never audio.
 - **Idempotency key** = first 16 hex digits of `sha256(conversation_id / key namespace / tool / canonical JSON arguments)`. The key namespace is the task id, except that a **follow-up task uses its parent's** for write and irreversible tools, so a second hand-off after a write cannot run the same write again under a new task id. The key leaves out the revision, so a restarted or replayed run gets the recorded result instead of a second refund. LangGraph needs this: code before `interrupt()` in a tool runs **twice** when the graph resumes. A deliberate repeat inside one task needs `repeatable=True`. The key is on `current_call().tool_call.idempotency_key` so your backend can refuse duplicates too.
@@ -2770,6 +2781,7 @@ class BrainTask:
     optional: bool = False                        # may be small talk: "nothing_to_do" is a fine answer
     deadline_s: float = 60.0
     first: bool = True                            # first task of this thread: render() includes the voice addendum
+    addendum: str | None = ""                     # that addendum: "" = the built-in text, None = none, else this text
     def render(self) -> str: ...                  # labelled text, ready to send to any agent (5.10)
 
 @dataclass(frozen=True, slots=True)
@@ -2839,6 +2851,8 @@ class BrainInfo:
     ungated: tuple[str, ...] = ()                 # e.g. vendor-hosted tools
     shields_writes: bool = True                   # False: execution cannot go through gateway.run (tool control ABORT),
                                                   # so a write cancelled with its run is recorded "unknown"
+    notes: tuple[str, ...] = ()                   # startup warnings about this agent, each "W105: <message>"; the adapter
+                                                  # does not print them: the session and check() show each once
 
 class BrainThread(Protocol):
     """One conversation with the agent. Long-lived; runs never overlap."""
@@ -3244,7 +3258,7 @@ class Director(Protocol):
     async def review(self, view: ConversationView) -> Action | Sequence[Action] | None: ...
 
 DirectorFn = Callable[[ConversationView], Action | Sequence[Action] | None | Awaitable[Action | Sequence[Action] | None]]
-DirectorLike = Director | DirectorFn              # anything accepted as a director: an object with review(), or a function
+DirectorLike = Director | DirectorFn | type[Director]   # an object with review(), a function, or a class: one object per call
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DirectorPolicy:
@@ -3690,7 +3704,9 @@ class Runtime(Protocol):
     @property
     def tag(self) -> str: ...
     def new_id(self, prefix: str) -> str: ...       # deterministic counters: "r7", "t3", "op_31"
-    def submit(self, op: ModelOp) -> bool: ...      # to the current link; False (and journaled) when no link is up
+    def submit(self, op: ModelOp) -> bool: ...      # to the current link; False (and journaled) when no link is up.
+                                                    # True means accepted: inside a step it is written when the step's
+                                                    # playback effects are done
     def emit(self, event: Event) -> None: ...       # buffered; published after the current step
     def journal(self, name: str, data: Mapping[str, Any], *, cause: str | None = None) -> None: ...
     def arm(self, name: str, delay_s: float) -> None: ...      # (re)arm a named timer -> TimerFired
@@ -3778,7 +3794,7 @@ One append-only JSONL file per session, `.easyv2v/sessions/<id>.jsonl`, mode 060
 |---|---|
 | `v`, `seq` | schema version; gap-free sequence |
 | `t`, `wall` | loop seconds since session start, the only clock used for durations; ISO wall time, for display only (written on about one record a second) |
-| `name` | an event's snake_case name, or `header`, `wire_out`, `wire_in`, `audio_second`, `delivery`, `floor`, `played_words` |
+| `name` | an event's snake_case name, or `header`, `setup`, `usage`, `wire_out`, `wire_in`, `audio_second`, `delivery`, `floor`, `played_words`, `stale_conn`, `unsent`, `late_words`, `answered_by_voice`, `status_reoffered`, `handler_failed`, `internal` |
 | `conn`, `seg`, `stage_rev`, `caller_rev`, `task` | the fences at that moment; `t3.2` is task 3, revision 2 |
 | `cause` | id of the receipt, task or tool that led to this record |
 | `data` | the event's own fields, derived from the dataclass (never a hand-kept allow-list) |
@@ -3795,7 +3811,7 @@ def read_journal(path: Path) -> Iterator[Mapping[str, Any]]: ...     # unknown k
 ```
 
 - Line 1 is a header: versions, the resolved model row with grades and overrides, prompt version and the setup digest, profile, stages, tool scopes, agent info. Two calls with the same digest ran the same configuration.
-- **Audio is never written per frame.** `audio_second` appears once a second with counts by fate. In `wire_*` records audio is replaced by its byte count. Wire records are written when `EASYV2V_WIRE=1` and always in tests and the demo.
+- **Audio is never written per frame.** `audio_second` appears once a second with counts by fate. In `wire_*` records audio is replaced by its byte count. Wire records are written when `EASYV2V_WIRE=1`; `rehearse()` and the demo set it, and a test that builds a `Session` itself sets the variable when it wants them.
 - `delivery` records every release: kind, floor, `waited_ms`, `waited_for`, `forced`, the op ids. `floor` records every floor change.
 - Credentials and headers are never written. Transcripts and tool arguments are, so the banner prints the path and the header says the file may contain personal data.
 - **No file I/O on the event loop.** `write()` assigns `seq`, keeps the record in memory for `records()`, and appends it to a bounded queue; one writer thread does all file I/O. With wire records on this is hundreds of records a second, and a slow disk must not become loop lag. If the queue overflows, the journal degrades to memory and warns once. `close()` flushes within teardown step 8's budget.
@@ -3850,6 +3866,7 @@ def explain(code: str) -> str: ...
 | W107 | an agent whose tools cannot be listed and no `agent_can=`: the voice prompt cannot say what the backend does |
 | W108 / W109 | `patience="brisk"` on a model where it shortens end-of-speech silence / a greeting that reads like an instruction |
 | W110 | a hold-mode monitor under a profile whose hold is `never`: it only observes |
+| W111 | no phrase table for the session's `language`: the phrase checks are off and `conveys` uses numbers and names only |
 
 Configuration problems raise at construction. Steering problems that depend on the situation return a `REFUSED` receipt carrying the code; programming errors visible without I/O raise at the call site (5.5).
 
@@ -4673,7 +4690,7 @@ Endpoint `wss://generativelanguage.googleapis.com/v1beta/interactions/live`, hea
 | `interaction.completed` / `interaction.cancelled` (also `canceled`) | `Disconnected(kind="closed", retry="never")` |
 | `error{error:{code,message}}` | before `created`, with INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND or FAILED_PRECONDITION (also integer codes 3, 5, 7, 9, 16 and a `status` string): `Disconnected(refused)`. After `created`: one request was refused -> `OpRejected` for the most recent unacknowledged op of the matching kind, else `Notice`; the session continues |
 | `step.*`, `usage_update`, `media.*` | ignored |
-| close 1008, 1002, 1003, 1009, 1010 | refused/never. 1007 after `created`: transient/now with a new interaction. 1011 or a quota error: transient/backoff |
+| close 1008, 1002, 1003, 1009, 1010 | refused/never. 1007 after `created`: transient/now with `resumable=False`, so the supervisor forgets the id and starts a new interaction. 1011 or a quota error: transient/backoff |
 
 Adapter notes: there is **no** `output.interrupted` on this model, no turn end, no text turn, no manual VAD. Keep the playback buffer near 250 ms (`reserve_ms`). The signal gate is a fixed threshold just above the noise the model emits between turns (RMS 0.0007), hence `silence_floor = 0.0010`; an adaptive gate latched onto the initial zeros in one integration and treated the whole call as one reply. Active tools persist through barge-in and cannot be cancelled. Google documents no 8 kHz input for this model, so with Twilio `resolve()` finds no common format and the **session** resamples: the uplink converts mu-law 8 kHz to 16 kHz on the way in, and the player converts 24 kHz to mu-law 8 kHz on the way out (5.4). The adapter only ever sees its own formats. `doctor` recommends the `audio` extra for that pair.
 
@@ -5068,8 +5085,9 @@ class ProbeResult:
 class ProbeContext(Protocol):
     """What a probe may use. The runner (WP9) implements it; tests use FakeProbeContext from the support kit."""
     dry_run: bool
-    async def session(self, **session_options: Any) -> Session: ...        # a live session, or one over the provider's fake
-    async def caller_audio(self, text: str) -> bytes: ...                  # cached spoken caller line
+    async def session(self, **session_options: Any) -> Session: ...        # a live session, or one over the provider's fake.
+        # Not started: the probe enters it. Every option goes to Session; `model` may be a VoiceModel
+    async def caller_audio(self, text: str) -> bytes: ...                  # cached spoken caller line, pcm16 at 24 kHz
     def spoken_within(self, session: Session, seconds: float) -> bool: ... # audio energy, not acks
     def log(self, line: str) -> None: ...
 
@@ -5083,6 +5101,8 @@ class Probe:
     est_usd: float
     run: Callable[[ProbeContext], Awaitable[ProbeResult]] = field(repr=False)
 ```
+
+Each probe module (`probes/openai.py`, `probes/gemini.py`) lists its probes in a module-level tuple `PROBES`, which the runner reads. `ProbeContext.session()` returns a session that is not started and passes every option on to `Session`.
 
 | Probe | Arms and sessions | Procedure | Measured | Settles | Change the default if |
 |---|---|---|---|---|---|
@@ -5104,7 +5124,7 @@ class Probe:
 | gem-5 | 20 each: an open `BLOCKING` call for 4 s; a receipt at 1.5 s; a bridge sentence before the call with a receipt at once; a 1.5 s progress timer | a 4 s agent | first word; total silence | `inline_answer_s`, the bridge line of the prompt | the receipt does not shorten silence, or the bridge arm wins: `inline_answer_s` follows |
 | gem-6 | 30 long replies | record audio and transcript | garbled or untranscribed speech; what precedes it | `untranscribed_alarm_s`, `on_untranscribed` | it does not occur: `report` |
 | gem-7 | 3 x 10 direct action commands on duplex; both style presets; thinking low against medium | after Google's fix of 2026-12-23 | calls made; claims without calls | `work_from_transcript`, `allow_writes`, `duplex_style`, duplex `thinking_level` | at least 9 of 10 fire in every run |
-| gem-8 | 20 each at 500, 800 and 1,200 ms end silence; relay against client-direct | a scripted caller with planned pauses | cut-ins; first word; relay cost | `end_silence_ms`, `vad_prefix_ms`, `vad_sensitivity`, the published relay cost | 500 ms cuts nobody off |
+| gem-8 | 20 each at 500, 800 and 1,200 ms end silence, and at 800 ms 20 each with `vad_prefix_ms` 300 and `vad_sensitivity` (LOW, LOW); relay against client-direct | a scripted caller with planned pauses | cut-ins; first word; relay cost | `end_silence_ms`, `vad_prefix_ms`, `vad_sensitivity`, the published relay cost | 500 ms cuts nobody off |
 | gem-9 | 20 greetings through a speech request; 20 in the start prompt | then 5 s of silence | spoken; first audio | `greeting_via`, `greeting_deadline_s`, `spoken_window_s` | the start prompt wins |
 | gem-10 | 40 requests as in C plus 20 "okay" replies; 20 late answers sent as a text turn | no steering | `ask_backend` missed; its delay; the late answer spoken; replay through our rules | `recover_handoffs`, `reply_grace_s`, `handoff_grace_s`, `settle_ms`, `reoffer_unheard`, `spoken_window_s`, `tell_slot`, `unbound_answer_slot` | as C |
 | gem-11 | 20 sibling-result pairs joined at 0 ms and at 150 ms; 40 tool calls; 40 tool results | record everything | a wrong second answer; prefixed tool names; no reply after a tool result | `join_results_ms`, `repair_tool_names`, `no_reply_s` | names are never prefixed: turn repair off |
@@ -5282,7 +5302,7 @@ The three source proposals are called A (steering semantics), B (developer ergon
 | 20 | Fake servers over real sockets (A, B) or an in-memory socket (C) | In-memory through the `Connector` seam, plus one loopback smoke test per adapter | Virtual time and real sockets do not mix |
 | 21 | Ground truth for "heard" in tests: the scripted model's own ledger (A, B) or audio that carries word ids (C) | `vox` | The ledger under test must be checked against something that is not itself |
 | 22 | Profile per stage (B) | Not adopted; `Stage(hold=True)` covers the one field that matters per stage | A whole profile per stage multiplies states; the hold is the only setting whose cost is per stage |
-| 23 | Size: all three were at the ceiling | A library of about 12,750 lines plus a shipped test kit of about 1,260 (section 4), with probes, fakes and contract suites outside the wheel and hosted delegation, the Claude adapter, text mode, keypad approval and the input tape deferred | Depth in steering, bridge, playback, the scripted model and the GPT-Live adapter was kept whole; the review showed three budgets were too small to be honest |
+| 23 | Size: all three were at the ceiling | A library of about 12,860 lines plus a shipped test kit of about 1,260 (section 4), with probes, fakes and contract suites outside the wheel and hosted delegation, the Claude adapter, text mode, keypad approval and the input tape deferred | Depth in steering, bridge, playback, the scripted model and the GPT-Live adapter was kept whole; the review showed three budgets were too small to be honest |
 
 **Changes made after the four reviews** (each was verified against this document and the research before it was adopted):
 
@@ -5530,7 +5550,7 @@ So a package depends on other packages **only through signatures that exist in t
 
 **Depends on:** WP0a
 
-**Owns:** `src/easyv2v/brains/openai_agents.py`, `src/easyv2v/brains/pydantic_ai.py`, `src/easyv2v/brains/langgraph.py`, `tests/brains/test_openai_agents.py`, `tests/brains/test_pydantic_ai.py`, `tests/brains/test_langgraph.py`
+**Owns:** `src/easyv2v/brains/_shared.py`, `src/easyv2v/brains/openai_agents.py`, `src/easyv2v/brains/pydantic_ai.py`, `src/easyv2v/brains/langgraph.py`, `tests/brains/test_openai_agents.py`, `tests/brains/test_pydantic_ai.py`, `tests/brains/test_langgraph.py`
 
 **Delivers:** The three adapters of 5.8, each against the framework's own key-free test model (OpenAI Agents SDK scripted model, PydanticAI FunctionModel, LangChain fake chat models), lazily imported, with truthful BrainInfo: transactional memory, the tool gate with execution routed through ToolGateway.run so that writes survive a cancel, native approval pauses bridged to ctx.ask, memory="thread" or "window", per-call deps, plain strings ending in a question turned into needs_input. Floors: openai-agents>=0.30, pydantic-ai-slim>=2.84, langchain>=1.7 with langgraph>=1.3. Depends on WP0a files only (brains/protocol.py, the tools and view signatures, the BrainContract base, FakeBrainContext).
 

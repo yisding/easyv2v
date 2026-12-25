@@ -237,3 +237,15 @@ async def test_shutdown_does_not_wait_longer_than_its_budget() -> None:
     await rig.bridge.shutdown(budget_s=1.0)
     assert asyncio.get_running_loop().time() - started <= 1.01
     assert run.closed and [event.code for event in rig.runtime.emitted(Problem)] == ["agent_slow_to_stop"]
+
+
+@pytest.mark.parametrize(("said", "stops"), [("no no no stop it please", True), ("stop stop stop stop stop", True),
+                                             ("stop by the shop on Friday", False)])
+async def test_fillers_and_repeats_do_not_hide_a_stop(said: str, stops: bool) -> None:
+    rig = Rig()
+    await rig.running()
+    await rig.advance(1.0)
+    rig.bridge.on_stop_phrase(said, rig.now)
+    rig.say(said)
+    await rig.advance(0.5)
+    assert (rig.task().status is TaskStatus.STOPPED) is stops

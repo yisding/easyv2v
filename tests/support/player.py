@@ -156,8 +156,9 @@ class FakePlayer(Player):
         self._record("on_generation_ended", ev, now)
         return self.edge
 
-    def on_transcript(self, ev: Transcript, now: float) -> None:
+    def on_transcript(self, ev: Transcript, now: float) -> int:
         self._record("on_transcript", ev, now)
+        return self.segment_now
 
     def on_played(self, head: Playhead) -> Cut | None:
         self._record("on_played", head)

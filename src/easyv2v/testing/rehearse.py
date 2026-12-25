@@ -6,8 +6,12 @@ import asyncio
 import copy
 import os
 import re
+import shutil
+import tempfile
+import time
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 from easyv2v._clock import now as loop_now
@@ -48,6 +52,7 @@ class Rehearsal:
         self.voice, self._make = voice, make
         self._events: list[Event] = []
         self._shown = False
+        self._scratch: Path | None = None                  # holds the journal of an app that names no path
 
     def caller_says(self, text: str, *, over: bool = False) -> None:
         """Returns once it has been said. Without `over`, the caller waits for a pause first."""
@@ -103,6 +108,7 @@ class Rehearsal:
 
     @property
     def report(self) -> SessionReport:
+        self._saved()
         return self.session.report()
 
     @property
@@ -155,6 +161,16 @@ class Rehearsal:
                     return float(heard)
         return None
 
+    def _saved(self) -> None:
+        """Until the journal's file, which a thread writes, has every record: an assertion on the report reads it."""
+        journal = self.session._journal
+        for _ in range(200):                               # at most a second
+            if journal.path is None or journal.degraded or journal._closed:
+                return
+            if journal.path.exists() and journal.path.read_bytes().count(b"\n") >= sum(1 for _ in journal.records()):
+                return
+            time.sleep(0.005)
+
     # ---- the loop ----
     async def _start(self) -> None:
         self.caller = Caller()
@@ -205,7 +221,11 @@ class Rehearsal:
         loop = self._runner.get_loop()
         assert isinstance(loop, VirtualTimeLoop)
         loop.use_real_time()                               # shutdown waits for threads, which know no virtual clock
-        self._runner.close()
+        try:
+            self._runner.close()
+        finally:
+            if self._scratch is not None:
+                shutil.rmtree(self._scratch, ignore_errors=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,8 +238,9 @@ def rehearse(app: VoiceApp, *, script: Sequence[Rule] = (), like: str | None = N
              profile: Profile | str | None = None) -> Rehearsal:
     # raises EASYV2V_E116 when the app's agent is a framework agent with a live model and `agent=` is not given.
     # Live means getattr(adapt_agent(app.agent), "needs_live_model", False). The session comes from a shallow copy of
-    # the app whose `model` and `agent` attributes are replaced, through app.session(MemoryTransport(), ...)
-    """Use it as `with rehearse(app) as call:`. like: the voice to imitate; by default the app's own."""
+    # the app whose `model` and `agent` attributes are replaced, through app.session(Caller().transport, ...)
+    """Use it as `with rehearse(app) as call:`. like: the voice to imitate; by default the app's own. The journal goes
+    to a temporary directory until the block ends, unless the app's `journal=` is a path or False."""
     acting = app.agent if agent is None else agent         # a live model is as wrong when it comes through `agent=`
     if acting is not None and getattr(adapt_agent(acting), "needs_live_model", False):
         raise error("E116")
@@ -230,4 +251,11 @@ def rehearse(app: VoiceApp, *, script: Sequence[Rule] = (), like: str | None = N
     if agent is not None:
         copied.agent = agent
     options: dict[str, Any] = {} if profile is None else {"profile": profile}
-    return Rehearsal(voice, lambda caller: copied.session(caller.transport, **options))
+
+    def make(caller: Caller) -> Session:
+        if copied._options.get("journal", True) is True:
+            call._scratch = Path(tempfile.mkdtemp(prefix="easyv2v-rehearse-"))
+            options["journal"] = call._scratch / "rehearsal.jsonl"
+        return copied.session(caller.transport, **options)
+    call = Rehearsal(voice, make)
+    return call

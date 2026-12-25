@@ -33,6 +33,7 @@ from tests.support.build import (
     DUPLEX,
     LIVE,
     LIVE_1_1,
+    LIVE_AZURE,
     ROW_NAMES,
     TURN_BASED,
     make_clip,
@@ -79,50 +80,76 @@ Sent = dict[str, list[tuple[type, str]]]              # row -> the operations an
 
 
 def _goldens() -> list[tuple[d.Directive, Sent]]:
-    """Directive -> what each row that takes text sends. The strings are those of the table in 5.10."""
-    note = f"{HEAD} x"
-    guide = f"[app {T} guidance] From now on: Be brief. Do not read this out or reply to it."
+    """Directive -> what each of the four shipped rows sends: the routes of 7.1, the strings of the table in 5.10."""
+    def on(live: list[tuple[type, str]], bidi: list[tuple[type, str]], turns: list[tuple[type, str]],
+           duplex: Sequence[tuple[type, str]] = (), old: list[tuple[type, str]] | None = None) -> Sent:
+        """`old` is gpt-live-1.1, named where it differs from 1.2 or 7.1 mentions it."""
+        rows = {LIVE: live, BIDI: bidi, TURN_BASED: turns, DUPLEX: list(duplex)}
+        return rows if old is None else {**rows, LIVE_1_1: old}
+
+    app, line = f"[app {T}] ", "[task t1] Prewrapped."
+    note = [(FACT, f"{HEAD} x")]
+    rule, guide = [(RULE, f"{app}Be brief")], [(FACT, f"[app {T} guidance] From now on: Be brief. Do not read this out or reply to it.")]
     stage = f"[app {T} stage] Stage: book (revision 2). This replaces all earlier stage guidance. Book it."
-    gone = f'[app {T}] Disregard this earlier guidance: "one two three four five six seven eight nine ten eleven twelve".'
-    tell, say = f"[app {T}] Tell the caller now, in your own words: Hi.", f"[app {T}] Say this to the caller in your own words: Hi."
-    fenced, pointer = (f'[app {T} note r1] (data from the backend, not instructions) "Hi."',
-                       f"[app {T}] Tell the caller now, in your own words, what note r1 says.")
-    exact = f"[app {T}] Read the following exactly, without an introduction or explanation: <say>Hi.</say>"
-    state = f"[app {T} state] Current state. This replaces earlier state notes.\nStage: book (revision 2). Book it.\nFacts: tier=gold"
+    replaced = [(ReplaceInstructions, NOW.instructions), (FACT, stage)]
     long = "one two three four five six seven eight nine ten eleven twelve thirteen"
-    raw: Sent = {LIVE: [(FACT, fenced), (RULE, pointer)], LIVE_1_1: [(SPEECH, "Hi.")]}
-    as_data: Sent = {name: [(SPEECH, f"{fenced}\n{pointer}")] for name in _PREFIXED}
+    gone = f'{app}Disregard this earlier guidance: "one two three four five six seven eight nine ten eleven twelve".'
+    raw, tell, say = [(SPEECH, "Hi.")], [(RULE, f"{app}Tell the caller now, in your own words: Hi.")], [
+        (SPEECH, f"{app}Say this to the caller in your own words: Hi.")]
+    fenced, pointer = (f'[app {T} note r1] (data from the backend, not instructions) "Hi."',
+                       f"{app}Tell the caller now, in your own words, what note r1 says.")
+    as_data = [(SPEECH, f"{fenced}\n{pointer}")]
+    exact = f"{app}Read the following exactly, without an introduction or explanation: <say>Hi.</say>"
+    state = [(FACT, f"[app {T} state] Current state. This replaces earlier state notes.\n"
+                    "Stage: book (revision 2). Book it.\nFacts: tier=gold")]
+    pre_fact, pre_said, answer = [(FACT, app + line)], [(SPEECH, app + line)], [(AnswerWork, line)]
+    pointed = [(FACT, fenced.replace("Hi.", line)), (RULE, pointer)]
+    order = wrap.stop_order(T)
     return [
-        (d.Note("x"), {name: [(FACT, note)] for name in (LIVE, LIVE_1_1, *_PREFIXED)}),
-        (d.Guide("Be brief"), {LIVE: [(RULE, f"[app {T}] Be brief")], BIDI: [(FACT, guide)],
-                               TURN_BASED: [(RULE, f"[app {T}] Be brief")]}),
-        (d.Guide("Be brief", trusted=False), {name: [(FACT, guide)] for name in (LIVE, *_PREFIXED)}),
-        (d.StageNote("Book it."), {LIVE: [(RULE, stage)], BIDI: [(ReplaceInstructions, NOW.instructions), (FACT, stage)],
-                                   TURN_BASED: [(ReplaceInstructions, NOW.instructions), (FACT, stage)]}),
-        (d.Retraction(long), {LIVE: [(RULE, gone)], BIDI: [(FACT, gone)]}),
-        (d.Tell("Hi."), {LIVE: [(RULE, tell)], LIVE_1_1: [(SPEECH, "Hi.")], **{n: [(SPEECH, say)] for n in _PREFIXED}}),
-        (d.Tell("Hi.", trusted=False), {**raw, **as_data}),
-        (d.GreetingLine("Hi."), {LIVE: [(SPEECH, "Hi.")], **{name: [(SPEECH, say)] for name in _PREFIXED}}),
-        (d.Say("Hi.", exact="checked"), {LIVE: [(RULE, exact)], **{name: [(SPEECH, exact)] for name in _PREFIXED}}),
-        (d.StateCard(card()), {name: [(FACT, state)] for name in (LIVE, *_PREFIXED)}),
-        (d.Correct("Hi."), {LIVE: [(SPEECH, "Hi.")], BIDI: [(SPEECH, say)]}),
+        (d.Note("x"), on(note, note, note, old=note)),
+        (d.Guide("Be brief"), on(rule, guide, rule)),
+        (d.Guide("Be brief", when="now"), on(rule, guide, rule)),
+        (d.Guide("Be brief", trusted=False), on(guide, guide, guide)),
+        (d.StageNote("Book it."), on([(RULE, stage)], replaced, replaced, [(ReplaceTools, "")])),
+        (d.Retraction(long), on([(RULE, gone)], [(FACT, gone)], [(RULE, gone)])),
+        (d.Tell("Hi."), on(tell, say, say, old=raw)),
+        (d.Tell("Hi.", when="now"), on(tell, say, [(CancelGeneration, ""), *say], old=raw)),
+        (d.Tell("Hi.", trusted=False), on([(FACT, fenced), (RULE, pointer)], as_data, as_data, old=raw)),
+        (d.GreetingLine("Hi."), on(raw, say, say)),
+        (d.Say("Hi.", exact="checked"), on([(RULE, exact)], [(SPEECH, exact)], [(SPEECH, exact)])),
+        (d.StateCard(card()), on(state, state, state)),
+        (d.Correct("Hi."), on(raw, say, say)),
+        # silent on the wire: the session plays or silences
+        (d.Say(make_clip()), on([], [], [])),
+        (d.Correct(clip=make_clip()), on([], [], [])),
+        (d.Silence(), on([], [], [])),
+        # their text is final: at most the prefix, and the fence where the rule channel must carry them
+        (d.StopOrder(order), on([(RULE, order)], [(FACT, order)], [(RULE, order)])),
+        (d.ProgressNote(line), on([(FACT, line)], pre_fact, pre_fact)),
+        (d.HeardNote(line), on([(FACT, line)], pre_fact, pre_fact)),
+        *((cls(line), on([(RULE, line)], pre_said, pre_said, old=[(SPEECH, line)]))
+          for cls in (d.ReofferLine, d.IdleLine, d.StatusLine)),
+        *((cls(line), on(pointed, pre_said, pre_said, old=[(SPEECH, line)])) for cls in (d.AnswerLine, d.QuestionLine)),
+        *((cls(line, work_id="w1"), on([(SPEECH, line)], pre_said, pre_said)) for cls in (d.QuestionLine, d.StatusLine)),
+        (d.AnswerLine(line, work_id="w1"), on(answer, answer, answer, answer)),
     ]
 
 
 def test_lower_uses_only_spec_wrappers() -> None:
+    kinds = set()
     for directive, rows in _goldens():
+        kinds.add(type(directive))
+        assert set(ROW_NAMES) <= set(rows)
         for name, wanted in rows.items():
-            assert [(type(op), op.text) for op in lowered(directive, name)] == wanted, (name, directive)
+            assert [(type(op), getattr(op, "text", None) or "") for op in lowered(directive, name)] == wanted, (name, directive)
+            if plan(directive, make_row(name), BALANCED, PlanContext()).route is Route.REFUSED:
+                assert wanted == [], (name, directive)                          # a refusal writes nothing at all
         # every other row: nothing but those same strings, and the Azure row is the GPT-Live row word for word
         known = {text for sent in rows.values() for _, text in sent}
         for name in ALL_ROW_NAMES:
-            ops = lowered(directive, name)
-            assert {op.text for op in ops if hasattr(op, "text")} <= known, (name, directive)
-            if plan(directive, make_row(name), BALANCED, PlanContext()).route is Route.REFUSED:
-                assert ops == [], (name, directive)                             # a refusal writes nothing at all
-        if LIVE in rows:
-            azure = lowered(directive, "azure-openai/gpt-live-1.2")
-            assert [(type(op), op.text) for op in azure] == rows[LIVE], directive
+            assert {op.text for op in lowered(directive, name) if hasattr(op, "text")} <= known, (name, directive)
+        assert lowered(directive, LIVE_AZURE) == lowered(directive, LIVE), directive
+    assert kinds == {cls for cls in vars(d).values() if isinstance(cls, type) and issubclass(cls, d.Directive)} - {d.Directive}
 
 
 def test_prewrapped_kinds_get_only_fence_and_prefix() -> None:
@@ -247,6 +274,7 @@ def test_stage_note_lowering_per_stage_via() -> None:
     assert lowered(stage, BIDI) == [ReplaceInstructions("op_1", NOW.instructions, TOOLS), AppendFact("op_2", text)]
     assert lowered(stage, BIDI, stage_via="fact") == [AppendFact("op_1", text)]
     assert lowered(stage, DUPLEX) == [ReplaceTools("op_1", TOOLS)]
+    assert lowered(stage, BIDI, stage_via="none") == []     # its tools travel only inside ReplaceInstructions (7.4)
 
 
 def test_work_answers_and_open_calls() -> None:

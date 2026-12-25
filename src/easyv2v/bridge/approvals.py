@@ -63,6 +63,7 @@ class Approvals:
         self._runtime = runtime
         self._open: _Asked | None = None
         self._queue: deque[_Asked] = deque()
+        self._replied = ""                                 # how the caller's words answered the question that closed last
         # Called with the task and the time after a question opened (status ASKING) and after it closed. The bridge
         # sets it, to pause the deadline and to answer an open provider call with a receipt.
         self.on_asking: Callable[[TaskRecord, float], object] | None = None
@@ -220,7 +221,7 @@ class Approvals:
             self._queue.remove(asked)
         was_open = asked is self._open
         if was_open:
-            self._open = None
+            self._open, self._replied = None, reply.kind if reply.kind in ("yes", "no", "text") else ""
             self._runtime.disarm(_REPLY)
             if asked.receipt is not None and asked.receipt.state is ReceiptState.HELD:
                 asked.receipt.withdraw("the question was closed")

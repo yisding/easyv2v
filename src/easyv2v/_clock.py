@@ -17,6 +17,11 @@ def wall() -> float:
     return time.time()
 
 
+def perf() -> float:
+    """Monotonic seconds of real time; only for timing our own synchronous code (the 5 ms inline rule)."""
+    return time.perf_counter()
+
+
 class IdSource:
     """Deterministic counters per prefix: "r7", "t3", "op_31". Safe to call from any thread."""
     def __init__(self, session_id: str = "") -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from typing import Literal
 
 import pytest
@@ -85,6 +86,42 @@ def test_commit_needs_handoff_or_speech_after_caller_words() -> None:
     assert by_time.state(1.2).turn == "undecided"
     by_time.voice_text(1.3, start_ms=1_000)
     assert by_time.state(1.3).turn == "committed"
+
+
+def test_voice_heard_at_needs_a_played_onset() -> None:
+    floor = tracker()
+    floor.voice_onset(1, 1.0)
+    floor.voice_edge(True, True, 1.0)
+    assert floor.state(1.1).voice_audible and floor.state(1.1).voice_heard_at is None     # only about to be played
+    floor.voice_played(1, 1.2)
+    assert floor.state(1.3).voice_heard_at == 1.2
+    floor.voice_onset(2, 2.0)
+    assert floor.state(2.0).voice_heard_at == 1.2
+    floor.voice_played(2, 2.3)
+    assert floor.state(9.0).voice_heard_at == 2.3
+
+
+def test_voice_played_changes_nothing_else() -> None:
+    floor = tracker()
+    spoke(floor, 1.0, 2.0)
+    floor.speech_requested(2.1)
+    before = floor.state(2.2)
+    floor.voice_played(1, 2.2)
+    assert floor.state(2.2) == replace(before, voice_heard_at=2.2) and before.turn == "undecided" and before.speech_owed
+
+
+def test_our_own_answer_ends_an_owed_acknowledgement() -> None:
+    floor = tracker()
+    floor.handoff("d1", 1.0)
+    floor.work_answered("d2", 1.1)
+    assert floor.state(1.1).ack_owed and floor.state(1.1).ack_owed_for == "d1"
+    floor.work_answered("d1", 1.2)
+    assert not floor.state(1.2).ack_owed and floor.state(1.2).ack_owed_for is None
+    other = tracker(BIDI)                                   # nothing is owed where a note cancels nothing
+    other.handoff("d1", 1.0)
+    assert not other.state(1.0).ack_owed
+    other.work_answered("d1", 1.1)
+    assert not other.state(1.1).ack_owed
 
 
 def test_late_words_of_an_ended_utterance_do_not_reopen_the_turn() -> None:

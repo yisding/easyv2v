@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
+from easyv2v.audio.formats import AudioFormat, Clip
+from easyv2v.brains.plain import tool_loop
 from easyv2v.brains.protocol import Answer, BrainContext, BrainEvent, BrainInfo, BrainTask, ToolControl
 from easyv2v.bridge.gateway import Gateway
 from easyv2v.errors import EasyV2VError
 from easyv2v.events import (
+    AssistantStarted,
     CallerSaid,
     ConsumerLagged,
+    DeadAir,
     Event,
     FactsChanged,
     HoldChanged,
@@ -25,22 +30,23 @@ from easyv2v.events import (
 )
 from easyv2v.models import protocol as p, table as resolution
 from easyv2v.oversight import Monitor
-from easyv2v.profiles import FAST, IdlePolicy
+from easyv2v.profiles import FAST, BridgePolicy, IdlePolicy
 from easyv2v.session import session as session_module
 from easyv2v.session.ports import Parts
 from easyv2v.session.session import Session
-from easyv2v.steering.directives import Directive, Guide, Note, Retraction
+from easyv2v.steering.directives import Directive, Guide, Note, Retraction, Say
 from easyv2v.steering.receipts import Receipt, ReceiptState
 from easyv2v.steering.stages import Exit, Stage
 from easyv2v.tools import Allow, Deny, ToolRule, tool
 from easyv2v.transports.memory import MemoryTransport
 from easyv2v.types import TaskStatus
 from easyv2v.view import ConversationView
-from tests.session.kit import calling, codes, make_call
+from tests.session.kit import calling, codes, make_call, speaker
 from tests.support import calls_to, double, make_clip
 
 pytestmark = pytest.mark.virtual_time
 
+MULAW8 = AudioFormat("mulaw", 8_000)
 BIDI, DUPLEX = "gemini/gemini-live-1", "gemini/gemini-live-duplex-1"
 
 
@@ -253,6 +259,10 @@ async def test_construction_errors() -> None:
     known = (("find_slot", "find"), ("book_slot", "book"))
     assert code(instructions=object()) == "E101"
     assert code(profile="quick") == "E101"
+    assert code(monitors=[lambda speech: None]) == "E101"
+    assert code(tool_rules={"x": "read"}) == "E101" and code(tool_rules=["x"]) == "E101"
+    assert code(bridge={"agent_addendum": None}) == "E101"
+    assert code(behaviour=["barge_confirm_ms"]) == "E101"
     assert code(tools=[find_slot]) == "E106"
     assert code(agent=Agent(known=known), tool_rules={"bok_slot": ToolRule()}) == "E107"
     assert code(agent=Agent(known=known), read_only=["find_slots"]) == "E107"
@@ -279,6 +289,100 @@ async def test_start_event_header_and_notes() -> None:
         assert call.records("audio_second") == []
         await asyncio.sleep(1.2)
         assert call.records("audio_second")[0]["rx_ms"] > 800
+
+
+async def test_notes_have_codes_and_no_false_alarms() -> None:
+    def notes(**options: Any) -> tuple[str, ...]:
+        return make_call(agent=agent, **options).session._notes
+    agent = Agent(known=(("book_slot", "book"),))
+    assert [note[:5] for note in notes(language="de", read_only=["book_slot"])] == ["W111:"]
+    agent.info = replace(agent.info, notes=("W105: no checkpointer", "W105: no checkpointer"),
+                         needs_approval=frozenset({"book_slot"}))
+    assert notes(read_only=["book_slot"])[1:] == ("W105: no checkpointer",)
+    assert notes(read_only=["book_slot"])[0].startswith("W106: ")
+    assert notes(read_only=["book_slot"], approvals=lambda call, view: Allow()) == ("W105: no checkpointer",)
+
+
+async def test_the_rules_of_an_agents_own_tools_are_taken() -> None:
+    async def chat(messages: Any, tools: Any) -> Any:
+        raise NotImplementedError
+    agent = tool_loop(chat, tools=[find_slot])
+    session = make_call(agent=agent).session
+    rule = session._core.parts.gateway._rules["find_slot"]
+    assert rule.effect == "read" and not session._notes
+    assert "the caller asks for a time" in session._core.shell.delegate_when
+    assert not session._specs                                          # the voice model is not offered them
+    ours = make_call(agent=agent, tool_rules={"find_slot": ToolRule(effect="write")}).session
+    assert ours._core.parts.gateway._rules["find_slot"].effect == "write"
+
+
+async def test_startup_clips_are_checked_against_the_transport() -> None:
+    odd = make_clip("hello there", fmt=AudioFormat("pcm16", 44_100))
+    phone = MemoryTransport(phone=True)
+    phone._info = replace(phone.info, input_formats=(MULAW8,), output_formats=(MULAW8,))
+    for options in ({"greeting": odd}, {"greeting": Say(odd)}, {"bridge": BridgePolicy(waiting_clip=odd)}):
+        with pytest.raises(EasyV2VError) as failed:
+            make_call(transport=phone, **options)
+        assert failed.value.code == "EASYV2V_E103" and "44100 Hz" in failed.value.message
+    with pytest.raises(EasyV2VError) as failed:
+        make_call(greeting=Clip("hello there"))
+    assert failed.value.code == "EASYV2V_E404"
+    make_call(greeting=Clip("hello there"), speaker=speaker)
+    make_call(transport=phone, greeting=make_clip("hello there"))
+
+
+async def test_dead_air_names_what_was_open_during_the_silence() -> None:
+    for acknowledged in (True, False):
+        agent = Agent()
+        async with calling(agent=agent) as call:
+            agent.wait = asyncio.Event()
+            await call.caller.says("is friday free")
+            call.link.feed(p.WorkCall("w1", "handoff"))
+            await asyncio.sleep(1.0)
+            if acknowledged:
+                call.voice.say("let me check that")
+                await asyncio.sleep(1.5)
+            await asyncio.sleep(9.0)
+            agent.wait.set()
+            await asyncio.sleep(0.2)
+            call.voice.say("friday at three is free")
+            await asyncio.sleep(9.0)                                   # and then the caller thinks about it
+            await call.caller.says("then friday it is")
+            await asyncio.sleep(4.0)                                   # nobody answers
+            call.voice.say("sorry I was away")
+            await asyncio.sleep(1.0)
+            silences = [event for event in call.got(DeadAir) if event.seconds > 3.2]
+            assert [event.waiting_on for event in silences] == ["agent", "caller", "voice"]
+            assert [event.explained for event in silences] == [acknowledged, False, False]
+
+
+async def test_the_floor_knows_when_the_voice_was_first_heard() -> None:
+    async with calling() as call:
+        assert call.core.floor().voice_heard_at is None
+        call.voice.say("we are open today")
+        await call.until(lambda: call.got(AssistantStarted))
+        at = call.core.floor().voice_heard_at
+        assert at is not None and at == pytest.approx(call.now, abs=0.03)
+
+
+async def test_a_silent_answer_ends_the_wait_for_an_acknowledgement() -> None:
+    """The voice's own acknowledgement is cancelled by our answer, so nothing waits for it any more."""
+    agent = Agent()
+    async with calling(agent=agent) as call:
+        agent.wait = asyncio.Event()
+        await call.caller.says("is friday free")
+        call.link.feed(p.WorkCall("w1", "handoff"))
+        await asyncio.sleep(4.0)
+        call.caller.starts()                                           # a sound without words
+        agent.wait.set()                                               # the answer waits for its end
+        await asyncio.sleep(0.5)
+        call.link.feed(p.WorkCall("w2", "handoff"))                    # no new words: closed silently
+        await asyncio.sleep(0.1)
+        call.caller.stops()
+        await call.until(lambda: any(op.form == "spoken" for op in call.ops(p.AnswerWork)), within=8.0)
+        assert [(op.work_id, op.form) for op in call.ops(p.AnswerWork)] == [("w2", "silent"), ("w1", "spoken")]
+        closed, told = [record["t"] for record in call.session._journal.records() if record["name"] == "delivery"]
+        assert told - closed < 0.05                                    # it does not go on waiting for w2's acknowledgement
 
 
 async def test_subscribers_are_bounded_and_told_when_they_lag() -> None:

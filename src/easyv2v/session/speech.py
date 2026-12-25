@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
+from easyv2v.audio.formats import Clip
 from easyv2v.errors import EasyV2VError
 from easyv2v.events import (
     BargeIn,
@@ -28,7 +29,6 @@ from easyv2v.steering.receipts import Evidence, EvidenceKind, ReceiptState
 from easyv2v.types import Confidence, Strength
 
 if TYPE_CHECKING:
-    from easyv2v.audio.formats import Clip
     from easyv2v.models.protocol import AudioOut, GenerationEnded
     from easyv2v.playback.gate import Claim
     from easyv2v.playback.ledger import Heard
@@ -80,7 +80,7 @@ class _Closed:
 @dataclass(slots=True)
 class _Correction:
     receipt: Receipt
-    phase: Literal["stopping", "rebasing", "fixing"] = "stopping"
+    phase: Literal["stopping", "rebasing", "fixing", "voicing"] = "stopping"      # voicing: speaker= makes its audio
     stopped: bool = False                          # the stop order is acknowledged, or nobody can be told
 
 
@@ -151,7 +151,8 @@ class SpeechControl:
             onset = self._quiet_ms >= core.parts.row.behaviour.segment_gap_ms.value
         self._quiet_ms, self._voiced_at = 0.0, now
         closed = self._closed
-        if onset and closed is not None and closed.armed and not closed.until_resume and self._clip is None:
+        if onset and closed is not None and closed.armed and not closed.until_resume and self._clip is None and (
+                self._correction is None or self._correction.phase != "voicing"):
             self._reopen(now)
 
     def on_onset(self, segment: int, now: float) -> None:
@@ -420,6 +421,10 @@ class SpeechControl:
         assert closed is not None and correction is not None
         directive = receipt.directive
         if isinstance(directive, Correct) and directive.clip is not None:        # exact: our own audio, and at once
+            if not directive.clip.pcm:                               # the output stays closed until the audio is made
+                correction.phase = "voicing"
+                self.say(receipt, now)
+                return
             self._correction = None
             self._start_clip(receipt, directive.clip, True, now)
         elif closed.stop is None or closed.stop.settled and not closed.stop.unknown:
@@ -467,14 +472,18 @@ class SpeechControl:
     def say(self, receipt: Receipt, now: float) -> None:
         """A line that our own player will say. Words without audio go through speaker= first."""
         core, line = self._core, self._line(receipt.directive)
-        if not isinstance(line, str):
+        if isinstance(line, Clip) and line.pcm:
             self._made[receipt.id] = line
             core.offer(receipt, now)
             return
 
         async def make() -> None:
             try:
-                self._made[receipt.id] = replace(await core.speak(line), trusted=receipt.directive.trusted)
+                trusted = receipt.directive.trusted
+                if isinstance(line, Clip):                           # it keeps its name: "was this heard?"
+                    self._made[receipt.id] = replace(await core.speak(line.text), id=line.id, trusted=line.trusted and trusted)
+                else:
+                    self._made[receipt.id] = replace(await core.speak(line), trusted=trusted)
             except Exception as failure:
                 self._made[receipt.id] = failure
             core.arm(f"speech:made:{receipt.id}", 0.0)
@@ -482,15 +491,25 @@ class SpeechControl:
 
     @staticmethod
     def _line(directive: Directive) -> Clip | str:
+        if isinstance(directive, Correct) and directive.clip is not None:
+            return directive.clip
         return directive.line if isinstance(directive, Say) else str(getattr(directive, "text", ""))
 
     def _synthesised(self, receipt_id: str, now: float) -> None:
         made, receipt = self._made.get(receipt_id), self._core.parts.receipts.get(receipt_id)
+        voicing = self._correction is not None and self._correction.receipt is receipt
+        if voicing:
+            self._correction = None
         if isinstance(made, Exception):
             del self._made[receipt_id]
             self._core.parts.receipts.close(receipt_id, ReceiptState.REFUSED, f"speaker= could not make the audio: {made}", now)
         elif not receipt.settled:
-            self._core.offer(receipt, now)
+            if voicing and made is not None and not self._core.closing:
+                self._start_clip(receipt, made, True, now)
+            else:
+                self._core.offer(receipt, now)
+        if voicing and receipt.settled and self._closed is not None:             # nothing will replace what was silenced
+            self._closed.armed = True
 
     def play(self, receipt: Receipt, now: float, *, forced: bool) -> None:
         """Its moment has come. At its cap, or for "now", it takes the floor."""

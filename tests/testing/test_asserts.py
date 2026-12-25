@@ -190,15 +190,15 @@ def test_open_tasks_and_unheard_answers_fail() -> None:
 
 
 def test_told_is_what_the_journal_said_last() -> None:
-    """The bridge reports that an answer was heard with AnswerTold; the task of the report still says `nothing`."""
+    """Only an answer_told record says that the answer was heard. A report without a journal file knows it too."""
     done = make_task("t1", status=TaskStatus.DONE, answer="Friday")
     log = Log().emit(ev.TaskChanged(task=done, why="done"))
     with pytest.raises(AssertionError, match="never heard"):
         a.assert_every_answer_told(log)
     log.emit(ev.AnswerTold(task_id="t1", told="heard", offers=1, answer_ms=900.0))
-    assert log.report().tasks[0].told is Told.NOTHING, "this test is about a report that does not follow answer_told"
-    a.assert_every_answer_told(log)
-    a.assert_task(log, "t1", status="done", told="heard")
+    for subject in (log, log.report()):
+        a.assert_every_answer_told(subject)
+        a.assert_task(subject, "t1", status="done", told="heard")
     with pytest.raises(AssertionError, match="no task with"):
         a.assert_task(log, "t1", told="nothing")
     log.emit(ev.TaskChanged(task=dataclasses.replace(done, told=Told.GAVE_UP), why="gave up"))     # the newest record counts

@@ -116,7 +116,9 @@ class Runtime(Protocol):
     @property
     def tag(self) -> str: ...
     def new_id(self, prefix: str) -> str: ...       # deterministic counters: "r7", "t3", "op_31"
-    def submit(self, op: ModelOp) -> bool: ...      # to the current link; False (and journaled) when no link is up
+    def submit(self, op: ModelOp) -> bool: ...      # to the current link; False (and journaled) when no link is up.
+                                                    # True means accepted: inside a step it is written when the step's
+                                                    # playback effects are done
     def emit(self, event: Event) -> None: ...       # buffered; published after the current step
     def journal(self, name: str, data: Mapping[str, Any], *, cause: str | None = None) -> None: ...
     def arm(self, name: str, delay_s: float) -> None: ...      # (re)arm a named timer -> TimerFired

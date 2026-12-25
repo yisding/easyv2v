@@ -42,9 +42,9 @@ class Rig:
         return edge
 
     def text(self, text: str, start_ms: int | None = None, end_ms: int | None = None, generation: str | None = None,
-             **fields: Any) -> None:
-        self.player.on_transcript(Transcript("assistant", text, start_ms, end_ms, generation=generation, **fields),
-                                  self.now)
+             **fields: Any) -> int:
+        return self.player.on_transcript(
+            Transcript("assistant", text, start_ms, end_ms, generation=generation, **fields), self.now)
 
     def end(self, generation: str, reason: Literal["complete", "interrupted"] = "complete") -> Edge | None:
         return self.player.on_generation_ended(GenerationEnded(generation, reason), self.now)

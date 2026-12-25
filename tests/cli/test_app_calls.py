@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib.util
 import socket
 import sys
@@ -16,6 +17,7 @@ from websockets.asyncio.client import connect
 
 from easyv2v import app as app_module, events as ev
 from easyv2v.app import VoiceApp
+from easyv2v.brains import tool_loop
 from easyv2v.brains.protocol import BrainInfo, BrainThread, ToolControl
 from easyv2v.errors import error
 from easyv2v.oversight import Monitor
@@ -24,7 +26,7 @@ from easyv2v.session.session import Session
 from easyv2v.steering.receipts import ReceiptRecord, ReceiptState
 from easyv2v.steering.stages import Stage
 from easyv2v.testing import Caller, ScriptedVoiceModel, rehearse
-from easyv2v.tools import Allow, ToolCall, ToolRule
+from easyv2v.tools import Allow, ToolCall, ToolRule, tool
 from easyv2v.transports import local
 from easyv2v.types import TaskRecord, TaskStatus, Told
 from tests.support import FakeTransport, StubModel, make_clip, make_transport_info
@@ -154,6 +156,22 @@ def test_overrides_and_replaced_attributes_reach_the_session(sessions: list[Fake
         app.session(FakeTransport(), **{"profil": "strict"})                  # type: ignore[arg-type]
 
 
+def test_what_rehearse_and_the_demo_rely_on(sessions: list[FakeSession]) -> None:
+    """They read the options as given, replace both attributes on a shallow copy, and override the journal and the profile."""
+    first = StubModel()
+    app = VoiceApp(PERSONA, model=first, journal=False, language="fr")
+    assert app._options == {"journal": False, "language": "fr"} and VoiceApp(PERSONA)._options == {}
+    copied = copy.copy(app)
+    copied.model, copied.agent = other, agent = StubModel("gemini/gemini-live-1"), DeskBrain()
+    copied.session(FakeTransport(), journal=True, profile="strict")
+    app.session(FakeTransport())
+    changed, own = (session.options for session in sessions)
+    assert (changed["model"], changed["agent"], changed["journal"], changed["profile"]) == (other, agent, True, "strict")
+    assert (own["model"], own["agent"], own["journal"]) == (first, None, False) and "profile" not in own
+    assert all(session.steps == [] for session in sessions)                   # built, not started
+    assert app._options == {"journal": False, "language": "fr"}
+
+
 async def test_a_call_through_the_real_server() -> None:
     """The browser server on a loopback port: a WebSocket is a call, and hanging up ends its session."""
     with socket.socket() as probe:
@@ -258,6 +276,27 @@ def test_banner_lists_caller_approved_and_undeclared_tools_hold_waiting_and_echo
     assert "up to 1,100 ms added to all speech" in one_line and "refund (write, the caller confirms)" in one_line
     assert "our own audio after 12 s, so silence has a hard limit" in one_line
     assert "hold" not in banner(VoiceApp(PERSONA, model=StubModel()))        # no line when no hold can engage
+
+
+def test_an_agents_own_tool_specs_declare_their_effect() -> None:
+    @tool(effect="read")
+    def find_slots(day: str) -> str:
+        """Find the free slots of a day."""
+        return "9:30"
+
+    async def chat(messages: Any, tools: Any) -> Any:
+        raise AssertionError("nothing runs this agent")
+
+    def desk(model: Any, **options: Any) -> VoiceApp:
+        return VoiceApp(PERSONA, model=model, agent=tool_loop(chat, tools=[find_slots]), **options)
+    app = desk(StubModel())
+    found = app._examine()
+    assert "find_slots (read)   undeclared (treated as writes): none" in banner(app) and found.specs == ()
+    duplex = "gemini/gemini-live-duplex-1"                                    # writes are off there: E411 names them
+    assert "EASYV2V_E411" not in {issue.code for issue in desk(duplex).check()}
+    ruled = {"find_slots": ToolRule(effect="write")}                          # the app's own rule wins
+    assert "find_slots (write)" in banner(desk(StubModel(), tool_rules=ruled))
+    assert "EASYV2V_E411" in {issue.code for issue in desk(duplex, tool_rules=ruled).check()}
 
 
 def test_banner_counts_and_lists_only_tools_that_exist() -> None:

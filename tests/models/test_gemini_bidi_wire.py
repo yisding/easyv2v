@@ -11,9 +11,10 @@ import pytest
 from easyv2v.audio.formats import AudioFormat
 from easyv2v.errors import EasyV2VError
 from easyv2v.models import gemini_bidi_wire as wire, protocol as p
-from easyv2v.models.table import model_row
+from easyv2v.models.table import model_row, resolve
+from easyv2v.profiles import BALANCED
 from tests.foundation.spec import SPEC
-from tests.support import make_setup
+from tests.support import make_setup, make_transport_info
 
 ASK = p.ToolDecl("ask_backend", "...", {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]})
 FIND = p.ToolDecl("find_slots", "Find free slots.", {"type": "object", "properties": {}}, when="the caller asks for a date.")
@@ -28,7 +29,7 @@ def spec_lines(heading: str) -> list[dict[str, Any]]:
 
 def bidi_setup(**fields: Any) -> p.SessionSetup:
     return make_setup(**{"model": "gemini-live-1", "instructions": "...", "input_format": PCM16, "output_format": PCM24,
-                         "eagerness": None, "end_silence_ms": 800, **fields})
+                         "eagerness": None, "end_silence_ms": 800, "vad_prefix_ms": 100, "vad_sensitivity": ("HIGH", "HIGH"), **fields})
 
 
 def encoded(op: p.ModelOp, *, blocking: bool = True, names: dict[str, str] | None = None) -> dict[str, Any]:
@@ -50,10 +51,28 @@ def test_bidi_setup_golden() -> None:
 
 
 def test_bidi_setup_omits_what_is_not_set() -> None:
-    body = wire.setup_frame(bidi_setup(end_silence_ms=None), model_row("gemini", "gemini-live-1"))["setup"]
+    unset = bidi_setup(end_silence_ms=None, vad_prefix_ms=None, vad_sensitivity=None)
+    body = wire.setup_frame(unset, model_row("gemini", "gemini-live-1"))["setup"]
     assert "tools" not in body and "speechConfig" not in body["generationConfig"]
-    assert "silenceDurationMs" not in body["realtimeInputConfig"]["automaticActivityDetection"]
+    assert body["realtimeInputConfig"]["automaticActivityDetection"] == {"disabled": False}
     assert "null" not in json.dumps(body)
+
+
+def test_bidi_setup_follows_the_resolved_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+
+    def sent(**overrides: Any) -> tuple[p.SessionSetup, dict[str, Any]]:
+        resolved = resolve("gemini/gemini-live-1", profile=BALANCED, transport=make_transport_info("memory"), overrides=overrides)
+        setup = resolved.setup(instructions="...", tools=(ASK,), has_agent=True, voice="Fola")
+        return setup, wire.setup_frame(setup, resolved.model.row())       # the shipped row, as in connect()
+
+    setup, frame = sent()
+    assert frame == SETUP and setup.repair_tool_names
+    setup, frame = sent(vad_prefix_ms=300, vad_sensitivity=("LOW", "LOW"), repair_tool_names=False)
+    assert not setup.repair_tool_names
+    assert frame["setup"]["realtimeInputConfig"]["automaticActivityDetection"] == {
+        "disabled": False, "startOfSpeechSensitivity": "START_SENSITIVITY_LOW", "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+        "prefixPaddingMs": 300, "silenceDurationMs": 800}
 
 
 @pytest.mark.parametrize(("level", "behaviour"), [("minimal", "BLOCKING"), ("low", "NON_BLOCKING"),

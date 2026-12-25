@@ -44,6 +44,11 @@ def test_idsource_is_thread_safe() -> None:
     assert set(everything) == {f"x{n}" for n in range(1, 16_001)}       # none twice, none skipped
 
 
+def test_perf_is_real_and_monotonic() -> None:
+    first = _clock.perf()
+    assert _clock.perf() >= first and abs(first - time.perf_counter()) < 5.0
+
+
 # ---- the virtual loop --------------------------------------------------------------------------------------
 
 @pytest.mark.virtual_time
@@ -142,3 +147,5 @@ async def test_local_sockets_work() -> None:
 
 def test_provider_keys_are_hidden() -> None:
     assert not [name for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY") if name in os.environ]
+    # a proxy on this machine would carry a connection past the block
+    assert not [name for name in os.environ if name.upper() in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")]

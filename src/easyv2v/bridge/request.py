@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from easyv2v.brains.protocol import BrainTask
+from easyv2v.prompts import text as wrap
 from easyv2v.steering.directives import Note, StageNote
 from easyv2v.text import promise_phrase
 from easyv2v.types import Told
@@ -51,6 +52,7 @@ class RequestBuilder:
                          if task.told is Told.GAVE_UP and task.answer and task.id != record.id} - self._reported
         stage = self.stages.current if self.stages is not None else None
         rules = [item.text for item in view.in_force if isinstance(item, StageNote)]
+        addendum = self._policy.agent_addendum
         task = BrainTask(
             id=record.id, revision=record.revision, conversation_id=view.conversation_id, origin=record.origin,
             request=spoken or record.request or provider_request or "", provider_request=provider_request,
@@ -58,7 +60,8 @@ class RequestBuilder:
             new_turns=tuple(turn for _, turn in _after(view, self._ran)), transcript=view.turns,
             facts=self._facts(view), stage=view.stage, guidance=stage.guidance if stage else "".join(rules[-1:]),
             allowed_tools=stage.tool_names() if stage else None, already_done=tuple(already_done),
-            replaces=replaces, optional=optional, deadline_s=self._policy.deadline_s, first=self._first)
+            replaces=replaces, optional=optional, deadline_s=self._policy.deadline_s, first=self._first,
+            addendum=wrap.agent_addendum(self.language) if addendum == "" else addendum)
         self._given = self._seen = _mark(view)
         return task
 

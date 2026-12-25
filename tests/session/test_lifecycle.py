@@ -13,6 +13,7 @@ from easyv2v.models import protocol as p
 from easyv2v.session import lifecycle
 from easyv2v.session.lifecycle import Budget, Host
 from easyv2v.session.ports import Input, TimerFired
+from easyv2v.steering.directives import AnswerLine, Tell
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.steering.stages import Stage
 from easyv2v.tools import Allow
@@ -299,6 +300,22 @@ async def test_nothing_leaves_after_admission_closed() -> None:
         await stopping
         assert held.settled
         assert not [op for op in call.ops(object)[sent:] if not isinstance(op, p.AnswerWork | p.AnswerWorkBatch)]
+
+
+async def test_an_owed_answer_is_issued_while_steering_stays_closed() -> None:
+    async with calling() as call:
+        steering, receipts, seen = call.core.parts.steering, call.core.parts.receipts, []
+        real = receipts.open
+
+        def opened(*args: Any) -> Any:
+            seen.append(steering.closed)
+            return real(*args)
+        receipts.open = opened                                             # type: ignore[method-assign, assignment]
+        call.core.close_admission()
+        owed = call.core.issue(AnswerLine("done", task_id="t1", work_id="w1"))
+        other = call.core.issue(Tell("too late"))
+        assert owed.state is not ReceiptState.REFUSED and other.state is ReceiptState.REFUSED
+        assert seen == [True, True] and steering.closed
 
 
 async def test_uplink_is_restarted_once_then_the_call_ends() -> None:

@@ -24,7 +24,7 @@ from easyv2v.steering.stages import Stage, StageDecision
 from easyv2v.transports.protocol import KeyPressed, Played, Playhead, TransportClosed
 from easyv2v.types import Floor, LatencyClass, LatencyCost, Strength
 from tests.session.core_kit import CoreRig
-from tests.support import calls_to, script
+from tests.support import FakePlayer, calls_to, script
 
 AFTER = ["Gateway.on_floor", "Results.on_floor", "FloorTracker.utterance_ended", "FloorTracker.caller_settled",
          "FloorTracker.exchange_settled", "Delivery.expired", "Delivery.due"]
@@ -54,7 +54,8 @@ async def test_core_step_order_per_input() -> None:
         (model(p.Transcript("assistant", "hi")),
          ["player.on_transcript", "FloorTracker.voice_text", "Oversight.on_voice_text", link]),
         (model(p.Transcript("caller", "I want a table")),
-         ["FloorTracker.caller_text", "Oversight.on_caller_partial", "Approvals.on_caller_words", "Bridge.on_caller_words", link]),
+         ["player.on_transcript", "FloorTracker.caller_text", "Oversight.on_caller_partial", "Approvals.on_caller_words",
+          "Bridge.on_caller_words", link]),
         (model(p.ModelIdle(True)), ["FloorTracker.model_idle", link]),
         (model(p.WorkCall("w1", "handoff")), ["FloorTracker.handoff", "Recovery.covers", "Bridge.on_work_call", link]),
         (model(p.WorkCall("w2", "tool", tool="book")),
@@ -306,3 +307,28 @@ async def test_events_from_doubles_reach_callers_partial_text() -> None:
     rig.post(ports.FromModel(at=rig.now, event=p.Transcript("caller", " for two"), conn=1))
     assert [event.text for event in rig.published if isinstance(event, CallerPartial)] == ["a table", "a table for two"]
 
+
+
+async def test_transcripts_are_filed_where_the_player_put_them() -> None:
+    class Late(FakePlayer):
+        def on_transcript(self, ev: p.Transcript, now: float) -> int:
+            super().on_transcript(ev, now)
+            return 2
+    rig = CoreRig()
+    player = rig.parts.player = Late()
+    player.segment_now = 3
+    rig.post(ports.FromModel(at=rig.now, event=p.Transcript("assistant", "late words"), conn=1))
+    assert rig.core.utterances[2].text == "late words" and 3 not in rig.core.utterances
+    said = p.Transcript("caller", "a table")                           # and the caller's words reach the player too
+    rig.post(ports.FromModel(at=rig.now, event=said, conn=1))
+    assert player.called("on_transcript")[-1][0] is said
+
+
+async def test_the_floor_is_told_which_hand_offs_were_answered() -> None:
+    rig = CoreRig()
+    rig.core.submit(p.AnswerWork("op1", "w1", "done"))
+    rig.core.submit(p.AnswerWorkBatch("op2", (p.AnswerWork("op3", "w2", "a"), p.AnswerWork("op4", "w3", "b"))))
+    rig.core.submit(p.AppendFact("op5", "a fact"))
+    rig.link.up = False                                                # what did not leave answered nothing
+    rig.core.submit(p.AnswerWork("op6", "w4", "done"))
+    assert [work_id for work_id, _ in calls_to(rig.parts.floor, "work_answered")] == ["w1", "w2", "w3"]

@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 
 _PATH = "/v1beta/interactions/live"
 _REVISION = {"api-revision": "2026-05-20"}
-_VOICE_LANGUAGE = "en-US"                                  # sent with a voice; `provider_options` can replace speech_config
 
 
 class GeminiDuplex:
@@ -64,7 +63,7 @@ def create_event(setup: SessionSetup) -> wire.Frame:
     if setup.thinking_level is not None:
         generation["thinking_level"] = setup.thinking_level.lower()
     if setup.voice is not None:
-        generation["speech_config"] = [{"voice": setup.voice, "language": _VOICE_LANGUAGE}]       # always an array
+        generation["speech_config"] = [{"voice": setup.voice, "language": _language(setup.language)}]  # always an array
     event: wire.Frame = {"event_type": "interaction.create", "model": f"models/{setup.model.removeprefix('models/')}",
                          "store": False, "system_instruction": setup.instructions}
     if setup.tools:
@@ -76,6 +75,11 @@ def create_event(setup: SessionSetup) -> wire.Frame:
     if generation:
         event["generation_config"] = generation
     return wire.merged(event, setup.extra)
+
+
+def _language(code: str | None) -> str:
+    """The language sent with a voice. `provider_options` can replace the whole speech_config."""
+    return "en-US" if code in (None, "en") else code
 
 
 def connect_event(interaction_id: str) -> wire.Frame:
@@ -210,6 +214,7 @@ class _DuplexDecoder:
 
 class _DuplexLink(Link):
     _fatal = frozenset({1008, 1002, 1003, 1009, 1010})
+    _resumable_1007 = False
 
     def __init__(self, sock: JsonSocket, setup: SessionSetup, row: ModelRow, tap: WireTap, decoder: _DuplexDecoder) -> None:
         self._heard = decoder

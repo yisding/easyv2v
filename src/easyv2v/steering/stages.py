@@ -255,9 +255,9 @@ class StageMachine:
         return answer
 
     def _call(self, guard: Guard, name: str, view: ConversationView) -> bool:
-        started = _clock.wall()
+        started = _clock.perf()
         answer = _contained(guard, view)
-        if _clock.wall() - started > _SLOW_S:
+        if _clock.perf() - started > _SLOW_S:
             key = self._key(name)
             self._slow[key] = self._slow.get(key, 0) + 1
             if self._slow[key] == 2:

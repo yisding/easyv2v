@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
@@ -193,7 +194,8 @@ def truth(task_id: str, why: Literal["failed", "stopped", "deadline"],
 
 
 def denied(reason: str) -> str:
-    return f"DENIED: {_sentence(reason)} It has NOT happened."
+    said = f"DENIED: {_sentence(reason)}"
+    return said if "It has NOT run." in reason else f"{said} It has NOT happened."   # a stage refusal says it itself
 
 
 def reoffer_answer(tag: str, task_id: str) -> str:
@@ -287,12 +289,13 @@ def agent_addendum(language: str | None) -> str:
     return _ADDENDUM.get(language or LANG_FALLBACK, _ADDENDUM[LANG_FALLBACK])
 
 
+_ARGS_SHOWN = 120                                        # characters of the arguments of one call
 _OUTCOME: Mapping[str, str] = {"ok": "finished", "failed": "failed", "unknown": "started, outcome unknown"}
 
 
 def render_task(task: BrainTask) -> str:
     """What every framework agent is sent. Lines with no content are left out."""
-    lines = [agent_addendum(None)] if task.first else []
+    lines = [task.addendum or agent_addendum(None)] if task.first and task.addendum is not None else []
     if task.facts:
         lines.append(f"Known facts: {'; '.join(f'{name}={value}' for name, value in task.facts.items())}")
     if task.stage is not None:
@@ -326,4 +329,9 @@ def _spoken(turns: Sequence[Turn]) -> list[str]:
 
 
 def _outcome(action: ActionRecord) -> str:
-    return f"{action.tool} -> {_OUTCOME.get(action.status, action.status)}"
+    args = ", ".join(f"{name}={json.dumps(value, ensure_ascii=False, default=str)}"
+                     for name, value in action.arguments.items())
+    if len(args) > _ARGS_SHOWN:
+        args = f"{args[:_ARGS_SHOWN - 3]}..."
+    called = f"{action.tool}({args})" if args else action.tool
+    return f"{called} -> {_OUTCOME.get(action.status, action.status)}"

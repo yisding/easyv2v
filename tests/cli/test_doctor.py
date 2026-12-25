@@ -50,7 +50,7 @@ def test_doctor_exits_zero_without_keys(here: Path, monkeypatch: pytest.MonkeyPa
     (missing,) = report["data"]["issues"]
     assert missing["code"] == "EASYV2V_E201" and missing["blocking"]
     assert "Tool gate: intercept" in report["data"]["checks"]["agent"]
-    assert "undeclared (treated as writes): book_slot" in report["data"]["checks"]["tools"]
+    assert report["data"]["checks"]["tools"] == "book_slot (write)   undeclared (treated as writes): none"     # @tool declares it
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
     assert main(["doctor", "clinic:app"]) == 0

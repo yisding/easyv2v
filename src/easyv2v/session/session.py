@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 from easyv2v import text as words
 from easyv2v._clock import IdSource
 from easyv2v.audio.formats import Clip
+from easyv2v.audio.resample import can_convert
 from easyv2v.brains.protocol import ToolControl, adapt_agent
 from easyv2v.bridge.approvals import Approvals
 from easyv2v.bridge.bridge import Bridge
@@ -41,7 +42,7 @@ from easyv2v.events import (
 from easyv2v.journal.metrics import report_from
 from easyv2v.journal.writer import Journal
 from easyv2v.models.table import resolve
-from easyv2v.oversight import Oversight
+from easyv2v.oversight import Monitor, Oversight
 from easyv2v.playback.player import Player
 from easyv2v.profiles import BALANCED, FAST, STRICT, BridgePolicy, IdlePolicy, Limits, Profile
 from easyv2v.prompts.text import tool_decls
@@ -65,12 +66,12 @@ from easyv2v.types import TaskStatus
 from easyv2v.view import Facts
 
 if TYPE_CHECKING:
-    from easyv2v.audio.formats import Speaker
+    from easyv2v.audio.formats import AudioFormat, Speaker
     from easyv2v.brains.protocol import Brain, BrainInfo
     from easyv2v.journal.metrics import SessionReport
     from easyv2v.models.capabilities import ModelRow
     from easyv2v.models.protocol import ToolDecl, VoiceModel
-    from easyv2v.oversight import DirectorLike, Monitor
+    from easyv2v.oversight import DirectorLike
     from easyv2v.profiles import Patience
     from easyv2v.steering.receipts import ReceiptRecord
     from easyv2v.steering.stages import Stage
@@ -143,17 +144,20 @@ class Session:
         if not isinstance(instructions, str):
             raise error("E101", message=f"the first argument is the voice persona, not {type(instructions).__name__}",
                         fix="the first argument is the voice persona; pass your agent as `agent=`")
+        _check_kinds(tool_rules, monitors, bridge, behaviour)
         self._profile = chosen = _profile(profile)
         resolved = resolve(model, profile=chosen, patience=patience, overrides=behaviour, transport=info)
         row = resolved.row
         self._resolved, self._transport = resolved, transport
         self._brain: Brain | None = adapt_agent(agent) if agent is not None else None
         self._specs = {spec.name: spec for spec in map(tool_spec, tools)}
-        self._rules = _rules(self._specs, tool_rules or {}, read_only)
-        _check_tools(self._specs, self._rules, self._brain, stages, row, chosen)
+        known = {spec.name: spec for spec in getattr(self._brain, "tool_specs", ())} | self._specs     # with the agent's own
+        self._rules = _rules(known, tool_rules or {}, read_only)
+        _check_tools(known, self._rules, self._brain, stages, row, chosen)
         check_guidance(stages, row)
         _check_greeting(greeting, stages, row, chosen, planner.PlanContext(
             has_speaker=speaker is not None, has_stages=bool(stages), precision=info.precision))
+        _check_clips(greeting, bridge.waiting_clip, resolved.transport_out, speaker is not None)
         self.id = f"s_{secrets.token_hex(8)}"
         self.conversation_id = conversation_id or self.id
         self.caller_id = info.caller_id
@@ -161,7 +165,7 @@ class Session:
         self._journal = Journal(_journal_path(journal, self.id), session_id=self.id,
                                 wire=os.environ.get("EASYV2V_WIRE") == "1")
         self._journal_open = False
-        self._notes = _notes(self._brain, self._rules, agent_can, monitors, chosen, spoken)
+        self._notes = _notes(self._brain, self._rules, agent_can, monitors, chosen, spoken, asks=approvals is None)
         self._streams: list[_Stream] = []
         self._workers: set[asyncio.Task[None]] = set()
         self._closed = asyncio.Event()
@@ -546,6 +550,35 @@ def _profile(value: Profile | str) -> Profile:
                 fix=f"use {near!r}" if near else "use \"fast\", \"balanced\", \"strict\" or a Profile")
 
 
+def _check_kinds(tool_rules: object, monitors: object, bridge: object, behaviour: object) -> None:
+    """Values of a kind that would only fail deep inside, with a traceback (8.11)."""
+    rules = tool_rules if isinstance(tool_rules, Mapping) else {}
+    for name, takes, good in (
+            ("tool_rules", "a mapping of tool name to ToolRule", (tool_rules is None or isinstance(tool_rules, Mapping))
+             and all(isinstance(rule, ToolRule) for rule in rules.values())),
+            ("monitors", "a list of Monitor objects: monitors=[Monitor(check)]", isinstance(monitors, Sequence)
+             and all(isinstance(monitor, Monitor) for monitor in monitors)),
+            ("bridge", "a BridgePolicy", isinstance(bridge, BridgePolicy)),
+            ("behaviour", "a mapping of table key to value", behaviour is None or isinstance(behaviour, Mapping))):
+        if not good:
+            raise error("E101", option=name, message=f"{name}= takes {takes}", fix=f"pass {takes}")
+
+
+def _check_clips(greeting: str | Clip | Say | None, waiting: Clip | None, out: AudioFormat, has_speaker: bool) -> None:
+    """Recordings that will be needed in mid-call must be playable."""
+    if isinstance(greeting, Say):
+        greeting = greeting.line if greeting.exact == "guaranteed" else None
+    for clip in (greeting, waiting):
+        if not isinstance(clip, Clip):
+            continue
+        if not clip.pcm:
+            if not has_speaker:
+                raise error("E404", message=f"the clip {clip.id!r} has no audio, and there is no speaker=")
+        elif not can_convert(clip.format, out):
+            raise error("E103", message=f"the clip {clip.id!r} is {clip.format.rate} Hz {clip.format.encoding}; "
+                                        "this transport cannot play it")
+
+
 def _rules(specs: Mapping[str, ToolSpec], given: Mapping[str, ToolRule], read_only: Sequence[str]) -> dict[str, ToolRule]:
     """One rule per tool name: the tool's own, replaced by tool_rules=, made a read by read_only=."""
     rules = {name: spec.rule for name, spec in specs.items()} | dict(given)
@@ -603,12 +636,11 @@ def _abilities(given: Sequence[str], brain: Brain | None) -> tuple[str, ...]:
 
 
 def _notes(brain: Brain | None, rules: Mapping[str, ToolRule], agent_can: Sequence[str], monitors: Sequence[Monitor],
-           profile: Profile, language: str) -> tuple[str, ...]:
-    """What the app should know at startup; in SessionStarted and in the journal's header."""
+           profile: Profile, language: str, *, asks: bool) -> tuple[str, ...]:
+    """What the app should know at startup; in SessionStarted and in the journal's header. `asks`: the caller approves."""
     notes = []
     if not words.has_table(language):
-        notes.append(f"no phrase table for language {language!r}: checks that listen for phrases are off, and every "
-                     "spoken confirmation is taken as a no")
+        notes.append(f"W111: {error('W111').message} ({language!r})")
     if brain is not None:
         info = brain.info
         if info.tool_list is None and not agent_can:
@@ -617,11 +649,12 @@ def _notes(brain: Brain | None, rules: Mapping[str, ToolRule], agent_can: Sequen
             notes.append(f"treated as writes, because no rule declares them: {', '.join(undeclared)}")
         if info.ungated:
             notes.append(f"these tools do not pass the gate: {', '.join(info.ungated)}")
-        if waiting := sorted(info.needs_approval - {name for name, rule in rules.items() if rule.gate is not None}):
+        if waiting := asks and sorted(info.needs_approval - {name for name, rule in rules.items() if rule.gate is not None}):
             notes.append(f"W106: {error('W106').message}: {', '.join(waiting)}")
+        notes += info.notes
     if profile.hold == "never" and any(monitor.mode == "hold" for monitor in monitors):
         notes.append(f"W110: {error('W110').message}")
-    return tuple(notes)
+    return tuple(dict.fromkeys(notes))
 
 
 def _journal_path(journal: Path | bool, session_id: str) -> Path | None:
