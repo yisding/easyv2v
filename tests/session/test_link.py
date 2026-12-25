@@ -15,8 +15,8 @@ from easyv2v.errors import EasyV2VError, error
 from easyv2v.models import protocol as p
 from easyv2v.models.table import Resolved
 from easyv2v.prompts import text as wrappers
-from easyv2v.session.link import LINE_DROPPED, NO_GREETING, RETRY_S, LinkSupervisor
-from easyv2v.session.ports import FromModel, Input, LinkChanged, Parts, TimerFired
+from easyv2v.session.link import ANSWER_NOW, LINE_DROPPED, NO_GREETING, RETRY_S, LinkSupervisor
+from easyv2v.session.ports import FromModel, Input, Parts, TimerFired
 from easyv2v.steering.delivery import Pending
 from easyv2v.steering.directives import (
     AnswerLine,
@@ -36,6 +36,7 @@ from easyv2v.steering.receipts import Evidence, EvidenceKind, Receipt, ReceiptBo
 from easyv2v.steering.store import DesiredState, card_tag
 from easyv2v.text import estimate_tokens
 from easyv2v.types import Floor
+from tests.session.kit import calling, codes
 from tests.support.build import (
     BIDI,
     DUPLEX,
@@ -109,8 +110,6 @@ class Rig:
                 self.stale.append(item)
         elif isinstance(item, TimerFired):
             self.link.on_timer(item.name, item.at)
-        elif isinstance(item, LinkChanged):
-            self.link.on_link_changed(item)
 
     async def __aenter__(self) -> Rig:
         await self.link.start()
@@ -816,3 +815,91 @@ async def test_an_unsupported_operation_is_reported_and_does_not_end_the_step() 
         rig.provider.refuses = (p.AppendRule,)
         assert rig.link.submit(p.AppendRule("op_1", "x")) is False
         assert [event.code for event in rig.runtime.emitted(ev.Problem)] == ["EASYV2V_E402"]
+
+
+# ---- a reply that is owed --------------------------------------------------------------------------------------
+LONG = "we are open from nine to five every weekday and from ten to four on a saturday " * 5
+
+
+async def test_an_answer_that_comes_before_the_transcript_is_an_answer() -> None:
+    """The whole reply arrives at once; the words it answers, and the end of their sound, arrive after it."""
+    async with calling(BIDI) as call:
+        for reply, voice_first in ((LONG, False), ("we are open", False), ("we are open", True)):
+            call.caller.starts()
+            await asyncio.sleep(0.8)
+            if not voice_first:
+                call.caller.stops()
+                await asyncio.sleep(0.3)
+            call.voice.say(reply)
+            await asyncio.sleep(0.3)
+            call.caller.words("when are you open")
+            if voice_first:
+                call.caller.stops()
+            await asyncio.sleep(40.0)
+            assert len(call.model.links) == 1 and not call.ops(p.RequestSpeech) and not codes(call)
+
+
+async def test_words_after_an_answer_are_owed_one_of_their_own() -> None:
+    async with calling(BIDI) as call:
+        await call.caller.says("when are you open")
+        call.voice.say("from nine to five")
+        await asyncio.sleep(4.0)
+        await call.caller.says("and on sunday")
+        await asyncio.sleep(9.0)
+        assert not call.ops(p.RequestSpeech)
+        await asyncio.sleep(2.0)
+        assert len(call.ops(p.RequestSpeech)) == 1 and len(call.model.links) == 1
+        await asyncio.sleep(11.0)
+        assert len(call.model.links) == 2
+
+
+@pytest.mark.parametrize("row", [LIVE, BIDI, DUPLEX])
+async def test_words_that_a_lost_link_took_along_get_their_reply(row: str) -> None:
+    async with calling(row) as call:
+        await call.caller.says("please cancel order forty two")
+        await asyncio.sleep(0.2)
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await call.until(lambda: len(call.model.links) == 2)
+        await asyncio.sleep(3.0)
+        asked = [op.text for op in (*call.ops(p.RequestSpeech), *call.ops(p.AppendRule)) if "waiting for your reply" in op.text]
+        if row == DUPLEX:                                      # takes no request to speak: its prompt says it
+            assert not asked and ANSWER_NOW in str(call.link.setup)
+        else:
+            assert len(asked) == 1
+
+
+async def test_a_lost_link_owes_nothing_after_an_answer_or_to_a_caller_who_talks() -> None:
+    async with calling(BIDI) as call:
+        await call.caller.says("when are you open")
+        call.voice.say("from nine to five")
+        await asyncio.sleep(3.0)
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await call.until(lambda: len(call.model.links) == 2)
+        call.caller.starts()
+        await asyncio.sleep(0.5)
+        call.caller.words("and on")
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await call.until(lambda: len(call.model.links) == 3)
+        await asyncio.sleep(4.0)
+        assert not call.ops(p.RequestSpeech)
+        assert not any(ANSWER_NOW in str(link.setup) for link in call.model.links)
+
+
+async def test_words_after_a_resume_token_are_told_to_the_resumed_session() -> None:
+    async with calling(BIDI) as call:
+        await call.caller.says("hello there")
+        call.voice.say("what can I do")
+        await asyncio.sleep(3.0)
+        call.caller.starts()
+        await asyncio.sleep(0.4)
+        call.caller.words("I want to")
+        call.link.feed(p.ResumeToken("tok"))                   # in the middle of the caller's turn
+        await asyncio.sleep(0.4)
+        call.caller.words(" cancel order forty two")
+        call.caller.stops()
+        call.link.feed(p.Disconnected("transient", "x", "now"))
+        await call.until(lambda: len(call.model.links) == 2)
+        await asyncio.sleep(2.0)
+        assert call.link.setup.resume_token == "tok"
+        told = " ".join(op.text for op in call.link.ops if isinstance(op, p.AppendFact))
+        assert "forty two" in told and "hello there" not in told

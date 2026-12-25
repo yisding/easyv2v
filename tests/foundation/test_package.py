@@ -34,7 +34,7 @@ class NoExtras:
             raise ModuleNotFoundError(f"not installed: {name}", name=name)
 sys.meta_path.insert(0, NoExtras())
 import easyv2v
-early = sorted(name for name in sys.modules if name.startswith("easyv2v."))
+early = sorted(name for name in sys.modules if name.startswith("easyv2v.") and name != "easyv2v._lazy")
 assert not early, f"import easyv2v also imported {early}"
 for package in ("easyv2v", "easyv2v.models", "easyv2v.brains", "easyv2v.transports", "easyv2v.testing"):
     module = importlib.import_module(package)
@@ -94,7 +94,7 @@ def test_every_file_of_the_layout_exists() -> None:
     listed = set(re.findall(r"^\| `([\w/]+\.py)` \| \d+ \|", layout, re.M)) | {"oversight.py"}
     package = ROOT / "src" / "easyv2v"
     present = {str(path.relative_to(package)) for path in package.rglob("*.py")}
-    assert len(listed) == 81                               # "14,120 lines in 81 files"
+    assert len(listed) == 83
     assert listed <= present, f"missing: {sorted(listed - present)}"
     unlisted = {name for name in present - listed if not name.endswith("__init__.py")}
     assert not unlisted, f"not in the layout: {sorted(unlisted)}"

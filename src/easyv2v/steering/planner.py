@@ -481,12 +481,28 @@ def _notes(tag: str, texts: Sequence[str]) -> list[str]:
 def _card(tag: str, card: str) -> list[str]:
     """A state card that is too long continues in another append."""
     parts: list[str] = []
-    for line in card.split("\n"):
+    for line in [part for line in card.split("\n") for part in _short_lines(tag, line)]:
         if parts and _fits(f"{parts[-1]}\n{line}"):
             parts[-1] += f"\n{line}"
         else:
             parts.append(_wrap.app_prefix(tag, line) if parts else line)
     return parts
+
+
+def _short_lines(tag: str, line: str) -> list[str]:
+    """A line of a state card that is too long for an append becomes several, each with its label: "Facts: ..."."""
+    if _fits(_wrap.app_prefix(tag, line)):
+        return [line]
+    label = next((label for label in ("Stage: ", "Facts: ", "In force: ", "Open tasks: ") if line.startswith(label)), "")
+    glue, rest = "; " if label == "Facts: " else " ", line.removeprefix(label)
+    lines: list[str] = []
+    for item in rest.split(glue) if label == "Facts: " else _text.sentences(rest):
+        for part in [item] if _fits(_wrap.app_prefix(tag, label + item)) else _text.sentences(item):
+            if lines and _fits(_wrap.app_prefix(tag, lines[-1] + glue + part)):
+                lines[-1] += glue + part
+            else:
+                lines.append(label + part)
+    return lines
 
 
 # ---- the two generated tables --------------------------------------------------------------------------
@@ -759,7 +775,7 @@ MECHANISMS: tuple[Mapping[str, str], ...] = tuple(dict(zip(_COLUMNS, cells, stri
      "when `waiting_clip=` or `speaker=` is given"),
     ("Spoken approval", "BRAIN", "0",
      "question and reply: typically 5-10 s. Bounded at about 60 s (floor wait {tell_cap_s} s, heard check "
-     "{spoken_window_s} s, {question_timeout_s} s reply window, one clarification). The task deadline is "
+     "{spoken_window_s} s, {question_timeout_s} s reply window, one clarification). A yes is read once the caller has been quiet for 700 ms. The task deadline is "
      "paused meanwhile",
      "tools with `confirm=`"),
     ("Monitor in `hold` mode, armed", "HOLD, up to {hold_ms} ms", "**0 while disarmed**",

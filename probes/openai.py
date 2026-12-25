@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 from easyv2v import _clock
 from easyv2v.audio.pcm import apply_gain, rms, silence
-from easyv2v.errors import EasyV2VError
 from easyv2v.events import (
     AnswerTold,
     AssistantSaid,
@@ -44,6 +43,7 @@ from easyv2v.text import is_backchannel, promise_phrase
 from easyv2v.transports.memory import PCM24, MemoryTransport
 from easyv2v.transports.protocol import CallerAudio
 from probes.api import Probe, ProbeContext, ProbeResult
+from probes.arms import ENOUGH, run_arms
 
 if TYPE_CHECKING:
     from easyv2v.view import ConversationView
@@ -56,9 +56,7 @@ SHIPPED = model_row("openai", "gpt-live-1.2").behaviour
 STEP_S = 0.02
 FLOOR = 0.003                                              # audio energy above this is speech, also when it is ducked
 JOIN_S = 0.3                                               # a shorter gap is a pause inside one stretch of speech
-ENOUGH = 10                                                # sessions per arm, or samples, below which nothing is concluded
 LIMITS = Limits(call_s=300.0, idle_close_s=None)           # a probe ends its calls itself
-FATAL = ("EASYV2V_E201", "EASYV2V_E302")                   # no other session would do better
 
 PERSONA = "You are the receptionist of Bright Dental, a dental clinic. Be brief and friendly."
 READING = ("Our clinic opens at eight on Monday. On Tuesday we open at nine. On Wednesday we are open until seven in the evening. "
@@ -230,26 +228,6 @@ class _InTurn:
         return lambda ctx: self._session(ctx, next(items))
 
 
-async def _measure(ctx: ProbeContext, probe: str, arms: Mapping[str, tuple[int, Arm]]) -> tuple[dict[str, list[Row]], int, list[str]]:
-    """Every arm its number of sessions, in random order; one session each in a dry run."""
-    order = [name for name, (count, _) in arms.items() for _ in range(1 if ctx.dry_run else count)]
-    random.Random(probe).shuffle(order)
-    rows: dict[str, list[Row]] = {name: [] for name in arms}
-    failed: list[str] = []
-    for number, name in enumerate(order, 1):
-        try:
-            measured = await arms[name][1](ctx)
-        except EasyV2VError as failure:
-            if failure.code in FATAL:
-                raise
-            failed.append(f"{name}: a session failed with {failure.code} and is not counted")
-            ctx.log(f"{probe} {number}/{len(order)} {failed[-1]}")
-            continue
-        rows[name] += measured
-        ctx.log(f"{probe} {number}/{len(order)} {name}: {measured}")
-    return rows, len(order), failed
-
-
 class _Verdicts:
     def __init__(self) -> None:
         self.measured: dict[str, str] = {}
@@ -314,8 +292,9 @@ def _probe(id: str, question: str, settles: Sequence[str], arms: Mapping[str, tu
            decide: Callable[[Rows, _Verdicts], object]) -> Probe:
     """arms: name -> (sessions, what is done in one, the session)."""
     async def run(ctx: ProbeContext) -> ProbeResult:
-        rows, sessions, failed = await _measure(ctx, id, {
-            name: (count, arm.fresh() if isinstance(arm, _InTurn) else arm) for name, (count, _, arm) in arms.items()})
+        found, sessions, failed = await run_arms(ctx, id, {
+            name: (count, partial(arm.fresh() if isinstance(arm, _InTurn) else arm, ctx)) for name, (count, _, arm) in arms.items()})
+        rows = {name: [row for session in measured for row in session] for name, measured in found.items()}
         verdicts = _Verdicts()
         decided = decide(rows, verdicts)
         if isinstance(decided, Awaitable):
@@ -503,6 +482,7 @@ async def replay(row: Row, *, triage: bool) -> bool:
 class _Offline:
     """What a replay needs of a context: words as audio that the scripted voice reads."""
     dry_run = True
+    limit: int | None = None
 
     async def session(self, **session_options: Any) -> Session:
         return Session(**session_options)

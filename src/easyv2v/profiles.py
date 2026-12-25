@@ -68,6 +68,11 @@ class BridgePolicy:
     stop_phrases: tuple[str, ...] | None = None   # None = the built-in list for `language`
     agent_addendum: str | None = ""               # "" = built-in text; None = none
 
+    def __post_init__(self) -> None:
+        if self.new_speech not in ("revise", "queue"):
+            raise error("E101", message=f"BridgePolicy(new_speech={self.new_speech!r}) is not known",
+                        fix="use 'revise' or 'queue'")
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class IdlePolicy:
@@ -81,4 +86,3 @@ class IdlePolicy:
 class Limits:
     call_s: float = 3600.0
     idle_close_s: float | None = 120.0            # open time is billed even when nobody talks
-    agent_runs: int | None = None

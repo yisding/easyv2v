@@ -21,6 +21,7 @@ class ProbeResult:
 class ProbeContext(Protocol):
     """What a probe may use. The runner (WP9) implements it; tests use FakeProbeContext from the support kit."""
     dry_run: bool
+    limit: int | None                  # the most sessions the probe may open (--sessions); None: as many as it lists
     async def session(self, **session_options: Any) -> Session: ...        # a live session, or one over the provider's fake.
         # Not started: the probe enters it. Every option goes to Session; `model` may be a VoiceModel
     async def caller_audio(self, text: str) -> bytes: ...                  # cached spoken caller line, pcm16 at 24 kHz

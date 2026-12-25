@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -73,6 +74,8 @@ async def http(port: int, path: str, *, method: str = "GET", **headers: str) -> 
         head, _, body = (await reader.read()).decode().partition("\r\n\r\n")
     writer.close()
     status, *fields = head.split("\r\n")
+    if not status:
+        return 0, {}, ""                                    # closed without an answer
     return int(status.split()[1]), {name.lower(): value for name, _, value in (line.partition(": ") for line in fields)}, body
 
 
@@ -105,8 +108,8 @@ async def test_one_port_serves_page_twiml_and_sockets() -> None:
         assert isinstance(first, CallerAudio) and first.pcm == b"\2\0" * 480 and second == KeyPressed("interrupt")
 
     calls = Calls()
-    async with running("twilio", calls) as port:
-        status, headers, body = await http(port, "/twiml?CallSid=CA1&From=%2B15550199", Host="voice.example.com")
+    async with running("twilio", calls, token="s3cret") as port:
+        status, headers, body = await http(port, "/twiml?CallSid=CA1&From=%2B15550199&token=s3cret", Host="voice.example.com")
         assert (status, headers["content-type"]) == (200, "text/xml; charset=utf-8")
         assert 'url="wss://voice.example.com/twilio"' in body
         assert [(await http(port, path))[0] for path in ("/", "/ws")] == [404, 404]
@@ -120,9 +123,9 @@ async def test_one_port_serves_page_twiml_and_sockets() -> None:
 
 async def test_only_get_is_answered() -> None:
     """Twilio's default is POST; it must not reach a call, and the answer says what to change."""
-    async with running("twilio", Calls()) as port:
+    async with running("twilio", Calls(), auth_token="12345") as port:
         status, _, body = await http(port, "/twiml", method="POST")
-        assert status >= 400 and "<Response>" not in body
+        assert (status >= 400 or status == 0) and "<Response>" not in body      # websockets before 17 only closes
 
 
 async def test_non_loopback_bind_needs_token() -> None:
@@ -133,6 +136,38 @@ async def test_non_loopback_bind_needs_token() -> None:
             assert refused.value.code == "EASYV2V_E204"
     async with running("browser", Calls(), host="0.0.0.0", token="s3cret") as port:
         assert (await http(port, "/health"))[0] == 200
+
+
+async def test_twilio_needs_a_secret_on_every_host() -> None:
+    """Twilio reaches a loopback bind through a tunnel or a proxy, and so does everybody else."""
+    for options in ({}, {"auth_token": None}, {"auth_token": ""}, {"public_url": "https://voice.example.com"}, {"token": ""}):
+        with pytest.raises(EasyV2VError) as refused:
+            await serve("twilio", Calls(), port=1, **options)      # type: ignore[arg-type]
+        assert refused.value.code == "EASYV2V_E204" and "auth_token" in refused.value.fix
+
+
+async def test_a_page_that_renames_this_computer_cannot_start_calls() -> None:
+    """DNS rebinding: Origin and Host agree, and both name the other page. The page itself is not served either."""
+    calls = Calls()
+    async with running("browser", calls) as port:
+        for host in (f"evil.example:{port}", "127.0.0.1.evil.example", "localhost.evil.example", "[::1", "192.0.2.1"):
+            status, _, body = await http(port, "/ws", Host=host, Origin=f"http://{host}", Upgrade="websocket",
+                                         Connection="Upgrade", Sec_WebSocket_Version="13", Sec_WebSocket_Key="AAAAAAAAAAAAAAAAAAAAAA==")
+            assert status == 403 and "token=" in body, host
+            assert (await http(port, "/", Host=host))[0] == 403
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}", "LOCALHOST", f"[::1]:{port}"):
+            assert (await http(port, "/", Host=host))[0] == 200, host
+    assert calls.transports == []
+    async with running("browser", calls, token="s3cret") as port:           # with a token any address will do
+        assert (await http(port, "/", Host="voice.example.com"))[0] == 200
+
+
+async def test_debug_logs_hold_no_token(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG")
+    async with running("browser", Calls(), token="s3cret") as port:
+        async with connect(f"ws://127.0.0.1:{port}/ws?token=s3cret", logger=logging.getLogger("elsewhere")) as page:
+            await page.close()
+    assert not [record for record in caplog.records if record.name != "elsewhere" and "s3cret" in record.getMessage()]
 
 
 async def test_the_token_guards_calls() -> None:
@@ -173,7 +208,7 @@ async def test_the_webhook_signature_is_checked() -> None:
 
 async def test_a_stream_without_a_token_never_reaches_the_app() -> None:
     calls = Calls()
-    async with running("twilio", calls) as port:
+    async with running("twilio", calls, auth_token="12345") as port:
         async with connect(f"ws://127.0.0.1:{port}/twilio") as phone:
             await phone.send(json.dumps(CONNECTED))
             await phone.send(json.dumps(start("guess")))
@@ -197,8 +232,8 @@ async def test_calls_beyond_the_limit_are_refused() -> None:
             await page.send('{"type":"config"}')
             await page.recv()
         await calls.until(2)
-    async with running("twilio", calls, max_calls=0) as port:
-        assert "<Reject" in (await http(port, "/twiml"))[2]
+    async with running("twilio", calls, max_calls=0, token="s3cret") as port:
+        assert "<Reject" in (await http(port, "/twiml?token=s3cret"))[2]
 
 
 async def test_an_app_that_fails_does_not_stop_the_server(caplog: pytest.LogCaptureFixture) -> None:

@@ -123,9 +123,7 @@ class _Ear:
         self.voiced_at = float("-inf")
         self._line = line
         self._runs = self._bytes = 0                       # runs that are done, and what was read of the next
-        self._rest: list[int] = []                         # samples that hold no whole frame yet
-        self._skip = 0                                     # samples still to come of a frame that has been decoded
-        self._last = -1
+        self._decoder = vox.Decoder()
 
     def listen(self) -> None:
         fmt = self._line.output_format
@@ -133,27 +131,11 @@ class _Ear:
             if index > self._runs:
                 self._runs, self._bytes = index, 0
             if begins and not self._bytes:
-                self._rest, self._skip, self._last = [], 0, -1
+                self._decoder = vox.Decoder()
             size = fmt.bytes_for(20)
             for at in range(self._bytes, len(pcm), size):
                 if rms(pcm[at:at + size], fmt) > _VOICE:
                     self.voiced_at = run.at + min(at + size, len(pcm)) / fmt.sample_width / fmt.rate
-            self._rest += vox._samples(pcm[self._bytes:], fmt)
+            end = run.at + len(pcm) / fmt.sample_width / fmt.rate              # when the last sample was played
+            self.words += [(word, end - left / fmt.rate) for word, left in self._decoder.feed(pcm[self._bytes:], fmt)]
             self._bytes = len(pcm)
-            self._decode(run.at + len(pcm) / fmt.sample_width / fmt.rate, fmt)
-
-    def _decode(self, end: float, fmt: AudioFormat) -> None:
-        """What vox.decode() does, resumable and with times. `end` is when the last sample was played."""
-        at, samples, end_of = self._skip, self._rest, len(self._rest)
-        while at + vox._CODED <= end_of:
-            code = vox._read(samples, at)
-            word = None if code is None else vox.VOCABULARY.word_of(code & ~vox._TOGGLE)
-            if code is None or word is None:
-                at += 1 if any(samples[at:at + vox._CODED]) else vox._CODED
-                continue
-            if code != self._last:
-                self.words.append((word, end - (end_of - at) / fmt.rate))
-            self._last = code
-            at += fmt.rate * 20 // 1000
-        del samples[:at]
-        self._skip = max(0, at - end_of)

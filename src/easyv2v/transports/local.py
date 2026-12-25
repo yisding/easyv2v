@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
 from easyv2v._clock import now as loop_now
-from easyv2v.errors import error
+from easyv2v.errors import add_extras, error
 from easyv2v.transports.memory import KEYS, PCM16, PCM24, EventQueue, check_formats
 from easyv2v.transports.protocol import CallerAudio, KeyPressed, Played, Playhead, TransportInfo
 
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 _BLOCK_MS = 10                                             # what the echo canceller takes at a time
 HALF_DUPLEX = ("easyv2v: half duplex: the voice does not hear you while it speaks. Press Enter to interrupt it. With "
-               "headphones use LocalTransport(echo=\"headset\"); for echo cancellation: uv add \"easyv2v[local,aec]\"")
+               "headphones use LocalTransport(echo=\"headset\"); for echo cancellation: ")          # and the command
 
 _log = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ class LocalTransport:
             device = importlib.import_module("sounddevice")
         except ImportError as why:
             raise error("E202", message="the microphone and speaker need the package sounddevice",
-                        fix='uv add "easyv2v[local]"') from why
+                        fix=add_extras("local")) from why
         except OSError as why:                             # the package is there, the system library is not
             raise error("E203", message=f"no audio on this computer: {why}",
                         fix='install PortAudio (Debian: apt install libportaudio2), or use app.run("browser")') from why
@@ -89,7 +89,7 @@ class LocalTransport:
             self._canceller.set_delay(sum(stream.latency for stream in self._streams))
         self._watch_keys()
         if self._explain:
-            print(HALF_DUPLEX, file=sys.stderr)
+            print(HALF_DUPLEX + add_extras("local", "aec"), file=sys.stderr)
 
     def events(self) -> AsyncIterator[TransportEvent]:
         return self._events.read()
@@ -211,7 +211,7 @@ class _EchoCanceller:
             self._rtc = importlib.import_module("livekit.rtc")
             module = importlib.import_module("livekit.rtc.apm").AudioProcessingModule
         except ImportError as why:
-            raise error("E202", message='echo="aec" needs the package livekit', fix='uv add "easyv2v[aec]"') from why
+            raise error("E202", message='echo="aec" needs the package livekit', fix=add_extras("aec")) from why
         self._input_rate, self._output_rate = input_rate, output_rate
         self._delay_ms = 0
         self._failed = False

@@ -7,12 +7,14 @@ from typing import Any
 
 import pytest
 
+from easyv2v.events import Problem
 from easyv2v.playback.ledger import Heard
 from easyv2v.profiles import BALANCED
 from easyv2v.steering import directives as d
 from easyv2v.steering.planner import PlanContext, plan
 from easyv2v.steering.receipts import Evidence, EvidenceKind, Receipt, ReceiptBook, ReceiptState
 from easyv2v.steering.verify import Verdict, Verifier
+from easyv2v.text import key_words
 from easyv2v.types import Confidence
 from tests.support import FakeRuntime
 from tests.support.build import BIDI, LIVE, make_row
@@ -64,7 +66,7 @@ def test_verify_windows_by_piece_and_by_utterance() -> None:
     live = Bench()
     live.piece(1, "Let me check. ", 500, 0.6, 0.7)
     receipt = live.place(d.Tell(SLOT), 1.0, ms=1_000)
-    assert live.piece(1, "The Thursday slot ", 1_200, 1.4, 1.3) == []            # said, but not played yet
+    assert live.piece(1, "The Thursday slot at three ", 1_200, 1.4, 1.3) == []            # said, but not played yet
     live.tick(1.4)
     assert receipt.state is S.OBSERVED
     assert receipt.timing.effect == 1.4 and receipt.timing.confidence is HIGH and receipt.timing.opportunity == 1.4
@@ -80,11 +82,11 @@ def test_verify_windows_by_piece_and_by_utterance() -> None:
 def test_pieces_confirmed_by_the_playback_ledger() -> None:
     bench = Bench()
     receipt = bench.place(d.Tell(SLOT), 1.0, ms=1_000)
-    bench.piece(1, "The Thursday slot ", 1_200, None, 1.3)
-    bench.piece(1, "at three is free.", 1_900, None, 1.8)
+    bench.piece(1, "The Thursday slot at three ", 1_200, None, 1.3)
+    bench.piece(1, "is free.", 1_900, None, 1.8)
     bench.tick(2.5)
     assert not receipt.settled                              # generated is not heard
-    bench.said(1, "The Thursday slot", started=1.4, now=2.6, unheard="at three is free.", ended=False)
+    bench.said(1, "The Thursday slot at three", started=1.4, now=2.6, unheard="is free.", ended=False)
     assert receipt.state is S.OBSERVED and receipt.timing.effect == 2.6
 
 
@@ -99,7 +101,7 @@ def test_window_ends_a_tail_after_the_utterance() -> None:
     late = Bench()
     receipt = late.place(d.Tell(SLOT), 1.0)
     late.said(1, "The Thursday", started=2.0, now=4.0)
-    late.said(1, "The Thursday slot is free.", started=2.0, now=5.0)
+    late.said(1, "The Thursday slot at three is free.", started=2.0, now=5.0)
     assert receipt.state is S.OBSERVED
     violated = Bench()
     receipt = violated.place(d.Tell(SLOT, expect=d.never(d.mentions("refund"))), 1.0)
@@ -151,12 +153,12 @@ def test_placement_is_last_ack() -> None:
     directive = d.Tell(SLOT, trusted=False)                 # a fact and a pointer: two operations
     receipt = bench.place(directive, 1.0, acked=False)
     bench.book.bind_ops(receipt.id, ["op_1", "op_2"])
-    bench.piece(1, "The Thursday slot ", 1_500, 1.6, 1.5)
+    bench.piece(1, "The Thursday slot at three ", 1_500, 1.6, 1.5)
     assert bench.book.record(receipt.id, Evidence(E.ACKED, 1.7)) is S.SENT
     assert bench.book.record(receipt.id, Evidence(E.ACKED, 2.0)) is S.ACKED
     bench.verifier.watch(receipt, placed_at=2.0, placed_ms=2_000, quiet_line=False)
     assert bench.tick(2.1) == []                            # what was said before the last ack does not count
-    bench.piece(2, "The Thursday slot is free. ", 2_600, 2.7, 2.6)
+    bench.piece(2, "The Thursday slot at three is free. ", 2_600, 2.7, 2.6)
     bench.tick(2.7)
     assert receipt.state is S.OBSERVED and receipt.evidence[-1].already_true
 
@@ -236,7 +238,8 @@ def test_batched_receipts_are_watched_together() -> None:
     leader = bench.book.by_op("op_1")
     assert leader is not None
     bench.book.record(leader, Evidence(E.ACKED, 1.5))
-    bench.verifier.watch(bench.book.get(leader), placed_at=1.5, placed_ms=1_500, quiet_line=False)
+    for note in notes:                                      # the Core places every receipt of a release
+        bench.verifier.watch(note, placed_at=1.5, placed_ms=1_500, quiet_line=False)
     bench.tick(1.52)
     assert [note.state for note in notes] == [S.DELIVERED] * 2
 
@@ -306,10 +309,25 @@ def test_note_read_out_after_it_was_delivered_is_still_recorded() -> None:
 
 
 def test_window_moves_to_the_ack_and_ignores_speech_between_write_and_ack() -> None:
-    bench = Bench()
-    told = bench.place(d.Tell(SLOT, retry=0), 1.0, acked=False)                 # written: the ack is still out
-    bench.said(1, SLOT, started=1.2, now=1.5, ended=False)                      # by utterance: it began after the write
-    assert told.state is S.OBSERVED                                             # the write is the placement until the ack
+    for directive in (d.Tell(SLOT, retry=0), d.Guide("No refunds.", expect=d.never(d.mentions("thursday")))):
+        bench = Bench()                                                         # written: the ack is still out
+        told = bench.place(directive, 1.0, acked=False)
+        bench.said(1, SLOT, started=1.2, now=1.5, ended=False)                  # the model said this of its own accord
+        bench.piece(1, SLOT, 1_200, 1.4, 1.5)
+        assert bench.tick(2.0) == [] and told.state is S.SENT                   # it proves nothing and breaks nothing
+        bench.book.record(told.id, Evidence(E.ACKED, 2.1))
+        bench.verifier.watch(told, placed_at=2.1, placed_ms=2_000, quiet_line=False)
+        assert bench.tick(2.2) == []
+        bench.piece(1, SLOT, 2_050, 2.3, 2.3)                                   # and this after it had been given the text
+        assert told.state is (S.OBSERVED if isinstance(directive, d.Tell) else S.FAILED)
+        assert told.evidence[-1].already_true
+    early = Bench()                                                             # a piece that overtook the ack
+    told = early.place(d.Tell(SLOT, retry=0), 1.0, acked=False)
+    early.piece(1, SLOT, 1_600, 1.8, 1.7)
+    early.book.record(told.id, Evidence(E.ACKED, 2.0))
+    early.verifier.watch(told, placed_at=2.0, placed_ms=1_500, quiet_line=False)
+    early.tick(2.02)
+    assert told.state is S.OBSERVED and told.timing.effect == 1.8
     other = Bench()
     told = other.place(d.Tell(SLOT, retry=0), 1.0, acked=False)
     other.book.record(told.id, Evidence(E.ACKED, 2.0))
@@ -387,3 +405,113 @@ def test_an_answer_that_joins_the_running_utterance() -> None:
     bench.said(1, "Let me check that.", started=0.5, now=2.0, unheard=f" {SLOT}")
     bench.tick(5.0)
     assert receipt.state is S.CUT_OFF
+
+
+def test_a_check_that_raises_costs_only_its_own_receipt() -> None:
+    def judge(said: str) -> bool:
+        raise KeyError("verdict")
+
+    for name in (LIVE, BIDI):
+        bench = Bench(name)
+        broken = bench.place(d.Tell("The slot is open.", expect=d.judged("my judge", judge), retry=1), 1.0)
+        told = bench.place(d.Tell(SLOT), 1.0)
+        bench.said(1, SLOT, started=2.0, now=3.0)
+        assert told.state is S.OBSERVED
+        for now in range(4, 20):
+            bench.tick(float(now))
+        assert broken.state is S.INCONCLUSIVE and broken.attempts == 1
+        assert "'my judge' raised KeyError" in broken.why
+        problem, = bench.book._runtime.emitted(Problem)                         # type: ignore[attr-defined]
+        assert (problem.code, problem.cause) == ("check_failed", broken.id)     # once, not at every tick
+
+
+def test_a_check_that_any_speech_passes_proves_little() -> None:
+    # whoever supplied it: an answer without key words, a line of the truth table, an app's own any_speech()
+    for directive in (d.AnswerLine("[task t1 - done] Result:\nDone.", expect=d.conveys("Done.")),
+                      d.AnswerLine("[task t1 - failed] It did not work.", expect=d.any_speech()),
+                      d.Tell(SLOT, expect=d.any_speech())):
+        assert _match(directive, "Is there anything else you need?", "Okay.") == [LOW, False]
+        assert _match(directive, "Is there anything else you need?", row=LIVE) == [LOW]
+    assert _match(d.AnswerLine("Sure.", expect=d.conveys(SLOT)), SLOT) == [MEDIUM]
+
+
+def test_long_speech_without_a_transcript_is_inconclusive() -> None:
+    for name in (LIVE, BIDI):
+        bench = Bench(name)
+        told = bench.place(d.Tell("Your refund arrived."), 1.0)
+        bench.said(1, "", started=2.0, now=3.2, ms=1_200)
+        assert bench.tick(4.6) == []                        # its words may still come
+        for now in (5.0, 5.2, 6.0):
+            bench.tick(now)
+        assert told.state is S.INCONCLUSIVE and told.attempts == 1 and "without a transcript" in told.why
+    late = Bench(BIDI)
+    told = late.place(d.Tell("Your refund arrived."), 1.0)
+    late.said(1, "", started=2.0, now=3.2, ms=1_200)
+    late.said(1, "Your refund arrived.", started=2.0, now=4.0, ms=1_200)
+    assert told.state is S.OBSERVED
+    cough = Bench(BIDI)
+    told = cough.place(d.Tell("Your refund arrived.", retry=0), 1.0)
+    cough.said(1, "", started=2.0, now=2.4, ms=400)
+    cough.tick(5.0)
+    assert told.state is S.FAILED
+
+
+def test_a_line_is_not_observed_before_or_without_the_value_it_carries() -> None:
+    line = "The table is booked and you will be sitting by the door at nine."
+    for name in (LIVE, BIDI):
+        for text, said in (("Your appointment is on Friday.", "Your appointment is on Monday."),
+                           ("Your flight leaves from gate seven.", "Your flight leaves from gate eight."),
+                           ("Your order 512 for Dana was approved.", "Your order 512 for Mark was approved."),
+                           (line, "The table is booked and you will be sitting by the door.")):
+            bench = Bench(name)
+            told = bench.place(d.Tell(text, retry=0), 1.0)
+            bench.said(1, said, started=2.0, now=4.0)
+            bench.piece(1, said, 2_000, 3.0, 3.0)
+            bench.tick(6.0)
+            assert told.state is S.FAILED, (name, text)
+        assert d.conveys(line).match("Your table is booked, and you will sit by the door at 9.")
+
+
+def test_a_number_said_in_words_of_an_unknown_language_is_not_a_miss() -> None:
+    def ends(text: str, said: str, language: str) -> Receipt:
+        bench = Bench(BIDI)
+        bench.verifier = Verifier(bench.row, language)
+        told = bench.place(d.Tell(text), 1.0)
+        bench.said(1, said, started=2.0, now=3.0)
+        bench.tick(5.0)
+        return told
+
+    told = ends("Su cita es a las 3", "Su cita es a las tres.", "es")
+    assert told.state is S.INCONCLUSIVE and told.attempts == 1 and "'es'" in told.why
+    assert ends("Su cita es a las 3", "Su cita es a las 3.", "es").state is S.OBSERVED
+    assert not ends("Le atiende Marta", "Le atiende otra persona.", "es").settled        # no number: a plain miss, tried again
+    assert not ends("The code is 3", "The code is there.", "en").settled
+
+
+def test_a_line_that_was_said_wrongly_names_the_words() -> None:
+    def why(directive: d.Directive, said: str) -> str:
+        bench = Bench()
+        receipt = bench.place(directive, 1.0)
+        bench.said(1, said, started=2.0, now=4.0)
+        bench.tick(5.5)
+        assert receipt.state is S.FAILED
+        return receipt.why
+
+    code = d.Say("Your code is 4 7 1 9.", exact="checked")
+    assert why(code, "Your code is 4 7 9 1.") == 'handed over, but the caller heard "Your code is 4 7 9 1." instead'
+    assert why(code, "How can I help you today?") == "handed over, but nothing like it was heard"
+
+
+def test_codes_and_prices_match_however_they_are_written() -> None:
+    for text, said, wrong in (
+            ("Your code is 4719.", "Your code is four seven one nine.", "Your code is four seven nine one."),
+            ("Your code is 4719.", "Your code is 4, 7, 1, 9.", "Your code is 4, 7, 9, 1."),
+            ("Call 555-123-4567.", "Call five five five, one two three, four five six seven.", "Call 555 123 4568."),
+            ("It costs $45.", "It costs forty-five dollars.", "It costs fifty-five dollars."),
+            ("It costs $249.50.", "It costs two hundred and forty-nine dollars and fifty cents.", "It costs $259.50."),
+            ("The desk is on June 1st.", "The desk is on June first.", "The desk is on June second."),
+            ("Order 1,200 is due at 3:00.", "Order twelve hundred is due at three.", "Order 1,300 is due at 3.")):
+        assert d.words_of(text).match(said) and d.words_of(said).match(text), text
+        assert not d.words_of(text).match(wrong), text
+        numbers = [word for word in key_words(text) if word[0].isdigit()]
+        assert d.carries(numbers).match(said) and not d.carries(numbers).match(wrong), text

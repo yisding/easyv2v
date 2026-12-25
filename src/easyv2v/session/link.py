@@ -18,6 +18,7 @@ from easyv2v.models.protocol import (
     AudioOut,
     ContextUsage,
     Disconnected,
+    GenerationEnded,
     GoingAway,
     Notice,
     ReplaceInstructions,
@@ -57,10 +58,15 @@ REBASE_WAIT_S = 10.0                             # rebase() waits this long for 
 SAME_ID_S = 60.0                                 # an interaction can be joined again for this long
 QUIET_S = 0.3                                    # a switch point needs both sides quiet this long
 COMPACTED = 0.2                                  # usage_ratio fell by this much: the provider compacted its context
+LATE_WORDS_S = 5.0                               # words this long after the caller's last sound are not the words of that sound
+OWED_S = 10.0                                    # words that a model left unanswered this long needed no reply
 _CATCH_UP, _CATCH_UP_TOKENS = "catch_up", 400        # the key of the note, and its size with its wrapper
+_NO_REPLY = "no_reply"                               # the reason of the rebase that a silent model gets
 
 NO_GREETING = "Do not greet. Say nothing until the caller speaks or a result arrives."
 LINE_DROPPED = "The line dropped for a moment; the caller's last words may be missing."
+SAY_AGAIN = "The line dropped for a moment: if you did not get their last words, ask the caller to repeat them."
+ANSWER_NOW = "Do not greet. The caller is waiting for your reply: answer their last words now, or ask them to repeat them."
 _TRANSIENT = ("EASYV2V_E301", "EASYV2V_E303")    # connect() errors that are worth another attempt
 
 
@@ -71,7 +77,7 @@ class _Slot:
     link: ModelLink
     setup: SessionSetup
     resumed: bool
-    heard: int                                   # turns of DesiredState.heard that this session already knows
+    heard: tuple[Turn, ...]                      # DesiredState.heard as this session already knows it
     shape: object                                # what else its prompt was built from
     silence: bytes
     ready_at: float = 0.0
@@ -96,7 +102,7 @@ class _Planned:
 
 
 class LinkSupervisor:
-    """Connects, retries and replaces the provider session. Implements LinkPort (session/core.py).
+    """Connects, retries and replaces the provider session.
 
     runtime, parts: the session's. resolved: what resolve() returned; its setup() builds every SessionSetup. desired: the
     current DesiredState. greeting: put into the first prompt (compose() uses it only where nothing can be said later).
@@ -128,7 +134,7 @@ class LinkSupervisor:
         self._lost_at: float | None = None
         # resume
         self._token: str | None = None                   # the newest one that was not None
-        self._token_heard = 0
+        self._token_heard: tuple[Turn, ...] = ()
         self._token_failures = 0
         # planned replacement
         self._planned: _Planned | None = None
@@ -141,6 +147,8 @@ class LinkSupervisor:
         self._ratio: float | None = None
         self._card: Receipt | None = None                # the state card sent after a compaction
         self._caller_rev: int | None = None
+        self._caller_on = False
+        self._words_from = 0.0                           # when the caller's newest utterance began
         self._owed_since: float | None = None            # the caller said something and nothing came back
         self._nudged = False
         self.fenced_ms = 0                               # audio of links that were not (yet) the session; never played
@@ -232,13 +240,16 @@ class LinkSupervisor:
                 self._answered()
         elif isinstance(ev, Transcript) and ev.who == "assistant" or isinstance(ev, WorkCall):
             self._answered()
+        elif isinstance(ev, GenerationEnded):
+            if ev.reason == "interrupted" and self._runtime.floor().caller_talking:
+                self._words_from = now                   # the caller went on: what they heard so far is no reply to that
         elif isinstance(ev, Usage):
             self._journal_usage(slot)
         elif isinstance(ev, Notice):
             self._runtime.emit(ProviderNotice(code=ev.code, message=ev.message))
         elif isinstance(ev, ResumeToken):
             if ev.token is not None:                     # None only means "not a safe moment": keep the last one
-                self._token, self._token_heard, self._token_failures = ev.token, len(self._desired().heard), 0
+                self._token, self._token_heard, self._token_failures = ev.token, self._desired().heard, 0
         elif isinstance(ev, ContextUsage):
             self._on_context(ev.ratio)
         elif isinstance(ev, GoingAway):
@@ -269,10 +280,8 @@ class LinkSupervisor:
             self._standby_failed(ev.reason, now, for_good=ev.retry == "never")
         return True
 
-    def on_link_changed(self, item: LinkChanged) -> None:
-        """Nothing to do: this component posted it."""
-
     def on_timer(self, name: str, now: float) -> None:
+        """Names that begin with "link:"."""
         if name != "link:ready" or self._closing:
             return
         arrived, self._arrived = self._arrived, None
@@ -314,11 +323,14 @@ class LinkSupervisor:
         self._last_conn += 1
         conn, desired = self._last_conn, self._desired()
         dropped = not first and self._live is None and self._planned is None
-        setup = self._setup(desired, self._token if resume else None, first=first, dropped=dropped)
+        # a model that takes no request to speak during the session is asked in its prompt
+        ask = not first and self._behaviour.unprompted_via.value == "none" and (
+            self._reply_owed() or (self._planned is not None and self._planned.reason == _NO_REPLY))
+        setup = self._setup(desired, self._token if resume else None, first=first, dropped=dropped, ask=ask)
         self._runtime.journal("setup", {"conn": conn, "digest": setup.digest(), "resumed": resume, "model": setup.model,
                                         "instructions": setup.instructions, "seed": setup.seed, "extra": setup.extra})
         link = await self._resolved.model.connect(setup, tap=self._tap(conn), conn=conn)
-        slot = _Slot(conn, link, setup, resume, self._token_heard if resume else len(desired.heard), _shape(desired),
+        slot = _Slot(conn, link, setup, resume, self._token_heard if resume else desired.heard, _shape(desired),
                      silence(setup.input_format, 20))
         if self._closing:                                # stop() came first: a link that arrives late is closed
             await link.close(timeout_s=1.0)
@@ -432,7 +444,6 @@ class LinkSupervisor:
             self._planned = planned                      # asked for while the link was down: this is still the old session
         self._lost_at, self._installed_at, self._ratio = None, now, None
         self._standby_failures, self._close_expected = 0, False
-        self._owed_since, self._nudged = None, False
         slot.muted = slot.voiced_at is not None
         self._start_reader(slot)
         if first or planned is not None:                 # the retry budget is for sessions that break
@@ -447,6 +458,7 @@ class LinkSupervisor:
         self._parts.bridge.on_link_replaced(now)
         self._settle_held(now)
         self._catch_up(slot, now)
+        self._ask_for_the_reply(planned, now)
         how: Literal["resume", "reseed", "rollover", "rebase"] = (
             "resume" if slot.resumed else planned.how if planned is not None else "reseed")
         self._runtime.emit(LinkRestored(how=how, gap_ms=gap_ms))
@@ -469,7 +481,9 @@ class LinkSupervisor:
         if not self._sends(self._caps.append_fact):
             return
         head = wrappers.note(self._runtime.tag, ["Said since your history was taken:"])
-        since = _newest(desired.heard[slot.heard:], None, _CATCH_UP_TOKENS - estimate_tokens(head))
+        known = {(turn.who, turn.started_at, turn.text) for turn in slot.heard}      # a turn that went on since is told whole
+        news = [turn for turn in desired.heard if (turn.who, turn.started_at, turn.text) not in known]
+        since = _newest(news, None, _CATCH_UP_TOKENS - estimate_tokens(head))
         if since:
             text, notes = " ".join([head, *map(_line, since)]), self._behaviour.note_slot.value
             if notes is not None and Floor.QUIET in notes.hold_in:       # on a quiet line it would be read out (6.4)
@@ -478,6 +492,23 @@ class LinkSupervisor:
                 self._runtime.submit(AppendFact(self._runtime.new_id("op_"), text))
         if not slot.resumed and slot.shape != _shape(desired):
             self._runtime.issue(self._state_card(desired))
+
+    def _ask_for_the_reply(self, planned: _Planned | None, now: float) -> None:
+        """The caller spoke, and the session that heard it is gone. The new one was told to wait for the caller, so without
+        a request both sides would wait. A caller who is still talking will be answered anyway."""
+        last_try = planned is not None and planned.reason == _NO_REPLY
+        calm = planned is not None and not last_try and now < planned.force_at           # replaced at a switch point
+        if calm or not (last_try or self._reply_owed()):
+            return
+        self._owed_since, self._nudged = None if last_try else now, False
+        if not self._runtime.floor().caller_talking and self._behaviour.unprompted_via.value != "none":
+            self._nudged = True
+            self._runtime.issue(IdleLine(f"{wrappers.nudge(self._runtime.tag)} {SAY_AGAIN}", key="nudge", source="runtime"))
+
+    def _reply_owed(self) -> bool:
+        """The caller said something, nothing came back, and nobody is working on it or asking them something."""
+        return (self._owed_since is not None and not self._runtime.floor().work_open
+                and self._parts.approvals.open_question is None)
 
     def _settle_in_flight(self, now: float) -> None:
         """What was written to the old link and has not ended (the table in 6.9). The receipt book decides which spoken
@@ -530,7 +561,9 @@ class LinkSupervisor:
             return
         receipt.directive, receipt.plan = directive, plan
         item = held or Pending(receipt.id, directive, plan, kind_of(directive), now, self._desired().stage_rev)
-        self._parts.delivery.offer(replace(item, directive=directive, plan=plan))
+        for older in self._parts.delivery.offer(replace(item, directive=directive, plan=plan)):
+            self._parts.receipts.close(older, ReceiptState.SUPERSEDED,
+                                       f"replaced by {receipt.id}, which has the same key", now)
 
     # ---- losing ----
     def _on_lost(self, slot: _Slot, ev: Disconnected, now: float) -> None:
@@ -649,21 +682,30 @@ class LinkSupervisor:
             self._owed_since, self._nudged = None, False
 
     def _watch_reply(self, now: float) -> None:
-        """A caller turn that needs a reply and gets no output: one nudge, then a new session."""
-        limit = self._behaviour.no_reply_s.value
-        floor = self._runtime.floor()
-        if limit is None:
-            return
+        """Is the caller owed a reply? Where the row sets a limit, no output for that long means: one nudge, then a new
+        session. A reply counts from the moment the caller's utterance began, because the transcript of the utterance and
+        the end of its sound may both arrive after the reply has."""
+        floor, limit = self._runtime.floor(), self._behaviour.no_reply_s.value
+        if floor.caller_talking and not self._caller_on:
+            self._words_from = now
+        self._caller_on = floor.caller_talking
         if floor.caller_rev != self._caller_rev:
             first, self._caller_rev = self._caller_rev is None, floor.caller_rev
+            if not floor.caller_talking and floor.caller_quiet_s > LATE_WORDS_S:
+                self._words_from = now                   # our voice detector missed them
             if not first:
                 self._owed_since, self._nudged = now, False
+        if floor.voice_heard_at is not None and floor.voice_heard_at >= self._words_from:
+            self._owed_since, self._nudged = None, False
         if self._owed_since is None:
             return
-        if (floor.caller_talking or floor.work_open or floor.gate != "open"
+        if (floor.caller_talking or floor.voice_audible or floor.work_open or floor.gate != "open"
                 or self._parts.approvals.open_question is not None or (self._planned is not None and self._planned.opens_at <= now)):
             self._owed_since = now                       # somebody else's turn, or our own audio: the wait starts again
-        elif now - self._owed_since >= limit:
+        elif now - self._owed_since >= (OWED_S if limit is None else limit):
+            if limit is None:                            # this model is trusted to know when there is nothing to say
+                self._owed_since = None
+                return
             if not self._nudged and self._behaviour.unprompted_via.value != "none":
                 self._nudged, self._owed_since = True, now
                 self._runtime.issue(IdleLine(wrappers.nudge(self._runtime.tag), key="nudge", source="runtime"))
@@ -671,15 +713,16 @@ class LinkSupervisor:
             self._owed_since, self._nudged = None, False
             self._runtime.emit(Problem(code="no_reply", message=f"no output for {limit:g} s after the caller spoke",
                                        fatal=False))
-            self.begin_rebase("no_reply", at_once=True)
+            self.begin_rebase(_NO_REPLY, at_once=True)
 
     # ---- the setup ----
-    def _setup(self, desired: DesiredState, token: str | None, *, first: bool, dropped: bool) -> SessionSetup:
+    def _setup(self, desired: DesiredState, token: str | None, *, first: bool, dropped: bool,
+               ask: bool = False) -> SessionSetup:
         """Every session, the first and each later one, is built here from the desired state."""
         caps = self._caps
         heard = tuple(turn for turn in desired.heard if turn.text)
         state = [] if first else [part for part in (
-            self._parts.store.state_card(desired), LINE_DROPPED if dropped else "", NO_GREETING) if part]
+            self._parts.store.state_card(desired), LINE_DROPPED if dropped else "", ANSWER_NOW if ask else NO_GREETING) if part]
         most, max_tokens = None if caps.seed_form == "note" else caps.seed_max_messages, caps.seed_max_tokens
         last: tuple[SeedTurn, ...] = ()
         if state and caps.seed_form == "turns" and "app" in caps.seed_roles:     # the state ends the seed, within its limits
@@ -694,7 +737,7 @@ class LinkSupervisor:
         seed: tuple[SeedTurn, ...]
         if caps.seed_form == "note":                     # the history is in the instructions; one labelled turn points at it
             seed = (SeedTurn("caller", wrappers.note(self._runtime.tag, [
-                "The conversation so far is in your instructions.", NO_GREETING])),) if history else ()
+                "The conversation so far is in your instructions.", ANSWER_NOW if ask else NO_GREETING])),) if history else ()
         else:
             seed = tuple(SeedTurn(turn.who if turn.who in caps.seed_roles else "assistant",
                                   turn.text + (" [interrupted]" if turn.interrupted and turn.who != "caller" else ""))

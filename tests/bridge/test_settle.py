@@ -13,35 +13,16 @@ from easyv2v.types import Floor, TaskStatus, Told
 from tests.bridge.rig import BIDI, ManualAgent, Rig
 
 
-async def test_settle_with_and_without_transcript_times() -> None:
-    timed = Rig()
-    timed.bridge.to_loop = lambda ms: ms / 1000
-    timed.runtime.advance(5)
-    timed.say("Book me in on Thursday.", started_at=4.0)
-    timed.call(offset_ms=4100)                             # the transcript has reached the hand-off: at once
-    await timed.turn()
-    assert [run.task.request for run in timed.agent.runs] == ["Book me in on Thursday."]
-
-    behind = Rig()
-    behind.bridge.to_loop = lambda ms: ms / 1000
-    behind.runtime.advance(5)
-    behind.say("Book me in", started_at=3.0, end=False)
-    behind.call(offset_ms=4500)
-    await behind.advance(0.05)
-    assert not behind.agent.runs                           # a word spoken before the hand-off is still missing
-    behind.say(" on Thursday.", started_at=4.4, grow=True)
-    await behind.turn()
-    assert behind.agent.runs[0].task.request == "Book me in on Thursday."
-
-    untimed = Rig()
-    untimed.say("Book me in", end=False)
-    untimed.call()
-    await untimed.advance(0.1)
-    untimed.say(" on Thursday.", grow=True, end=False)
-    await untimed.advance(0.1)
-    assert not untimed.agent.runs                          # quiet for 100 ms of 120
-    await untimed.advance(0.03)
-    assert untimed.agent.runs[0].task.request == "Book me in on Thursday."
+async def test_settle_until_the_transcript_is_quiet() -> None:
+    rig = Rig()
+    rig.say("Book me in", end=False)
+    rig.call()
+    await rig.advance(0.1)
+    rig.say(" on Thursday.", grow=True, end=False)
+    await rig.advance(0.1)
+    assert not rig.agent.runs                              # quiet for 100 ms of 120
+    await rig.advance(0.03)
+    assert rig.agent.runs[0].task.request == "Book me in on Thursday."
 
 
 @pytest.mark.parametrize(("patience", "waits"), [("normal", 0.25), ("brisk", 0.0), ("no-such-key", 0.25)])

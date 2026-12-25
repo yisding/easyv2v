@@ -49,7 +49,7 @@ Fix: correct the name; `easyv2v doctor app:app` lists the tools and the behaviou
 
 ### E108
 
-**This policy cannot be enforced on this agent.** Stages, tool rules and spoken confirmation need a hook in front of each tool call. This agent has none, or its hook cannot wait for an answer.
+**This policy cannot be enforced on this agent.** Stages, tool rules and spoken confirmation need a hook in front of each tool call. This agent has none, or its hook cannot wait for an answer, or this tool runs at its provider.
 
 Fix: use an agent whose tools can be intercepted, or remove the rule and check inside the tool.
 
@@ -99,7 +99,7 @@ Fix: pass agent=ScriptedBrain(...), or the framework's own test model: TestModel
 
 ### E201
 
-**An API key is missing.** The voice model needs its provider's key. A key of another provider never switches the model.
+**An API key is missing.** The voice model needs its provider's key, and the key must be usable: no space, line break or typographic quote in it. A key of another provider never switches the model.
 
 Fix: export OPENAI_API_KEY or GEMINI_API_KEY, or pass api_key=; `easyv2v demo` needs no key.
 
@@ -107,7 +107,7 @@ Fix: export OPENAI_API_KEY or GEMINI_API_KEY, or pass api_key=; `easyv2v demo` n
 
 **An optional extra is missing.** This feature needs a package that is not part of the core installation.
 
-Fix: install the extra, for example: uv add "easyv2v[local]".
+Fix: install the extra, for example: uv add "easyv2v[local]"; in a checkout of easyv2v: uv sync --inexact --extra local.
 
 ### E203
 
@@ -117,9 +117,9 @@ Fix: connect a device, or run the app in the browser: app.run("browser").
 
 ### E204
 
-**A non-loopback bind needs a token.** Anyone who can reach the port could start calls at your cost.
+**A non-loopback bind needs a token.** Anyone who can reach the port could start calls at your cost. Twilio mode needs a secret on every address, because Twilio reaches it through a public one.
 
-Fix: pass token=, or bind to 127.0.0.1.
+Fix: pass token=, or bind to 127.0.0.1; for Twilio pass auth_token= or token=.
 
 ## During a call
 
@@ -302,3 +302,9 @@ Fix: use profile="balanced" or "strict", or give the monitor mode="observe".
 **No phrase table for this language.** The phrase checks (stop words, yes/no, promises, claims, status questions, farewells) are off, every spoken confirmation is taken as a no, and `conveys` uses numbers and names only.
 
 Fix: use language="en", or pass BridgePolicy(stop_phrases=...) and decide approvals with ToolRule.gate.
+
+### W112
+
+**The agent's function gets the request as text.** Its first parameter is called `task` and has no annotation, so it is given a str and not the whole BrainTask.
+
+Fix: write `task: BrainTask` to get the whole task, or `request: str` for the text.

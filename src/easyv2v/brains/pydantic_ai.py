@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any
@@ -68,15 +69,20 @@ class _PydanticThread:
         self._id = conversation_id
         self._messages = list(messages)                    # replaced as a whole, and only by a run that succeeded
         self._running: list[Any] = []                      # the RunContext of the run that is going on
+        self._unread: dict[str, asyncio.Future[bool]] = {}     # queued messages that no model request has carried yet
 
     async def run(self, task: BrainTask, ctx: BrainContext) -> AsyncIterator[BrainEvent]:
         brain = self._brain
         try:
             result = await brain.agent.run(
                 _request(task, brain.window), message_history=self._messages or None,
-                deps=await _per_call(brain.deps, ctx.call), capabilities=_capabilities(ctx, self._running))
+                deps=await _per_call(brain.deps, ctx.call), capabilities=_capabilities(ctx, self._running, self._unread))
         finally:
             self._running.clear()
+            for waiting in self._unread.values():
+                if not waiting.done():
+                    waiting.set_result(False)
+            self._unread.clear()
         yield _framework_answer(result.output)
         if brain.window is None and ctx.current:           # a cancelled, failed or superseded run never gets here
             self._messages = result.all_messages()
@@ -84,21 +90,27 @@ class _PydanticThread:
                 await _settled(_maybe_await(brain.history.save(self._id, list(self._messages))))
 
     async def steer(self, task: BrainTask) -> bool:
-        """New words for the run that is going on. It reads them before its next model request, and is not over before."""
+        """New words for the run that is going on. It reads them before its next model request, and is not over before.
+        True once that request goes out: what the model answers to an older one was decided without these words, and the
+        gateway refuses it, because the run's lease has not moved."""
         if not self._brain.info.steer or not self._running:
             return False
         from pydantic_ai.exceptions import UserError
 
         try:
-            return self._running[-1].enqueue(task.render()) is not None
+            id = self._running[-1].enqueue(task.render())
         except UserError:                                  # it has just ended
             return False
+        if id is None:
+            return False
+        self._unread[id] = asyncio.get_running_loop().create_future()
+        return await self._unread[id]
 
     async def aclose(self) -> None:
         return None
 
 
-def _capabilities(ctx: BrainContext, running: list[Any]) -> list[Any]:
+def _capabilities(ctx: BrainContext, running: list[Any], unread: dict[str, asyncio.Future[bool]]) -> list[Any]:
     """The gate around every tool, and an answer for every pause: without a handler, a paused run fails."""
     from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, HandleDeferredToolCalls
     from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed
@@ -117,6 +129,18 @@ def _capabilities(ctx: BrainContext, running: list[Any]) -> list[Any]:
 
         async def before_run(self, ctx: Any) -> None:
             running.append(ctx)
+
+        async def before_model_request(self, ctx: Any, request_context: Any) -> Any:
+            """The framework has put the queued messages into this request by now."""
+            queued = {message.enqueue_id for message in ctx.pending_messages or ()}
+            read = [id for id in unread if id not in queued]
+            for id in read:
+                waiting = unread.pop(id)
+                if not waiting.done():
+                    waiting.set_result(True)
+            if read:
+                await asyncio.sleep(0)                     # the bridge moves the lease before the model answers
+            return request_context
 
         async def wrap_tool_validate(self, ctx: Any, *, call: Any, tool_def: Any, args: Any, handler: Any) -> Any:
             valid = await handler(args)

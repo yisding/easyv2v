@@ -15,7 +15,7 @@ from typing import Any
 
 from easyv2v import app as surface
 from easyv2v.cli.main import Output, load_app
-from easyv2v.errors import EasyV2VError
+from easyv2v.errors import EasyV2VError, add_extras
 from easyv2v.models.capabilities import ModelRow, Slot
 from easyv2v.models.table import model_row, resolve_model, voice_model
 from easyv2v.types import Floor
@@ -85,7 +85,7 @@ def _extras() -> str:
     for extra, packages in _EXTRAS.items():
         found = {package: _version(package) for package in packages}
         purpose = f" ({_WHAT_FOR[extra]})" if extra in _WHAT_FOR else ""
-        state = f'missing{purpose}: uv add "easyv2v[{extra}]"' if None in found.values() else (
+        state = f"missing{purpose}: {add_extras(extra)}" if None in found.values() else (
             ", ".join(f"{package} {version}" for package, version in found.items()))
         lines.append(f"{extra:<14}{state}")
     return "\n".join(lines)

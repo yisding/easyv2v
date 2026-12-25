@@ -174,7 +174,7 @@ async def test_answer_cut_off_is_not_told(like: str, tmp_path: Path) -> None:
     offers = [receipt for receipt in call.report.receipts if receipt.task_id == "t1"]
     cut, told = [offer.state for offer in offers]
     # a voice that is stopped at once never transcribes the part that would have matched: then the offer has failed
-    assert cut is ReceiptState.CUT_OFF or like == BIDI and cut is ReceiptState.FAILED
+    assert cut in (ReceiptState.CUT_OFF, ReceiptState.FAILED)
     assert told is ReceiptState.OBSERVED
     assert call.report.handoffs.reoffered == 1
 

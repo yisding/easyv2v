@@ -26,7 +26,9 @@ from easyv2v.transports.memory import PCM24, MemoryTransport
 from easyv2v.transports.protocol import CallerAudio
 from probes import runner
 from probes.api import Probe, ProbeContext, ProbeResult
+from probes.arms import least, run_arms, shares
 from probes.speech import READER, CallerSpeech, trimmed
+from tests.support import FakeProbeContext
 
 LIVE = "openai/gpt-live-1.2"
 
@@ -176,7 +178,30 @@ def test_dry_run_of_a_real_probe_talks_to_the_fake_server(provider: str, name: s
 def test_sessions_limit_ends_a_real_probe_early(capsys: pytest.CaptureFixture[str]) -> None:
     assert runner.main(["openai", "B", "--dry-run", "--sessions", "2"]) == 0      # its dry run has four sessions
     printed = capsys.readouterr().out
-    assert printed.count("a session failed with EASYV2V_E501 and is not counted") >= 2 and "\nkey " in printed
+    assert "2/2 " in printed and "3/" not in printed.partition("\nkey ")[0] and "failed" not in printed and "\nkey " in printed
+
+
+def test_a_limit_is_shared_equally_and_a_useless_one_is_named_before_money_is_spent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The documented command: 40 sessions of openai:B are 10 for each arm, which is enough for its verdicts."""
+    b, g = runner.load("openai")["openai:B"], runner.load("openai")["openai:G"]
+    assert shares([20] * 4, 40) == [10] * 4 and shares([10, 20, 30], 45) == [10, 18, 17] and shares([4, 4], None) == [4, 4]
+    assert (least([20] * 4), least([4, 4]), least([10, 30])) == (40, 8, 20)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    desk = Desk(monkeypatch, b, g, answer="no")
+    assert desk.run("openai", "B", "--sessions", "40", "--max-usd", "3") == 0 and "Too few" not in desk.text
+    assert desk.run("openai", "B", "--sessions", "39") == 0 and "Pass --sessions 40" in desk.text and "Nothing was run." in desk.text
+    assert desk.run("openai", "G") == 0 and "Too few" not in desk.text
+
+
+async def test_an_arm_that_opens_more_sessions_than_planned_keeps_what_was_measured() -> None:
+    async def one() -> int:
+        nonlocal opened
+        opened += 1
+        if opened > 2:
+            raise error("E501", message="--sessions 2 is used up")
+        return opened
+    opened = 0
+    assert await run_arms(FakeProbeContext(dry_run=False), 0, {"a": (5, one)}) == ({"a": [1, 2]}, 2, [])
 
 
 def test_what_was_measured_survives_a_probe_that_fails(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

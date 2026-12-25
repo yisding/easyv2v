@@ -12,6 +12,7 @@ from easyv2v import _clock
 from easyv2v.audio.formats import Clip
 from easyv2v.errors import EasyV2VError, error
 from easyv2v.prompts import text as wrap
+from easyv2v.steering.api import check_directive
 from easyv2v.steering.directives import Directive
 from easyv2v.text import did_you_mean, estimate_tokens
 
@@ -70,6 +71,8 @@ class Stage:
         self.exit_map()
         if wrong := _first(type(item).__name__ for item in self.enter if not isinstance(item, Directive)):
             raise _invalid(f"stage {self.name!r}: enter= holds a {wrong}, not a directive", "use Note(...), Guide(...), Tell(...) or Say(...)")
+        for item in self.enter:
+            check_directive(item)
         if wrong := _first(type(item).__name__ for item in self.after_heard if not isinstance(item, Clip | str)):
             raise _invalid(f"stage {self.name!r}: after_heard= holds a {wrong}, not a clip", "list Clips or clip ids")
 

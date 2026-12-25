@@ -10,7 +10,7 @@ name = Layers
 type = layers
 layers =
     easyv2v.app : easyv2v.cli : easyv2v.testing
-    easyv2v.session.core : easyv2v.session.session : easyv2v.session.speech : easyv2v.session.call : easyv2v.session.link : easyv2v.session.uplink : easyv2v.session.lifecycle
+    easyv2v.session.core : easyv2v.session.options : easyv2v.session.session : easyv2v.session.speech : easyv2v.session.call : easyv2v.session.link : easyv2v.session.uplink : easyv2v.session.lifecycle
     easyv2v.brains._shared : easyv2v.brains.detect : easyv2v.brains.langgraph : easyv2v.brains.openai_agents : easyv2v.brains.plain : easyv2v.brains.pydantic_ai : easyv2v.bridge : easyv2v.journal : easyv2v.models.gemini_bidi : easyv2v.models.gemini_bidi_wire : easyv2v.models.gemini_li : easyv2v.models.gpt_live : easyv2v.models.gpt_live_wire : easyv2v.oversight : easyv2v.playback : easyv2v.prompts.text : easyv2v.prompts.voice : easyv2v.steering.api : easyv2v.steering.delivery : easyv2v.steering.floor : easyv2v.steering.planner : easyv2v.steering.receipts : easyv2v.steering.stages : easyv2v.steering.store : easyv2v.steering.verify : easyv2v.transports.browser : easyv2v.transports.local : easyv2v.transports.memory : easyv2v.transports.server : easyv2v.transports.twilio
     easyv2v.models.table : easyv2v.models.socket
     easyv2v.session.ports
@@ -23,7 +23,7 @@ layers =
     easyv2v.transports.protocol
     easyv2v.models.capabilities
     easyv2v.models.protocol
-    easyv2v.errors : easyv2v.types : easyv2v.text : easyv2v._clock : easyv2v.audio
+    easyv2v.errors : easyv2v.types : easyv2v.text : easyv2v._clock : easyv2v._lazy : easyv2v.audio
 
 [importlinter:contract:component-playback]
 name = L3: playback imports no other component
@@ -304,6 +304,7 @@ source_modules =
     easyv2v.prompts.text
     easyv2v.steering.receipts
     easyv2v.session.core
+    easyv2v.session.options
     easyv2v.session.session
     easyv2v.session.speech
     easyv2v.session.call
@@ -353,6 +354,7 @@ source_modules =
     easyv2v.cli.doctor
     easyv2v.cli.replay
     easyv2v.session.core
+    easyv2v.session.options
     easyv2v.session.session
     easyv2v.session.speech
     easyv2v.session.call
@@ -405,6 +407,7 @@ source_modules =
     easyv2v.types
     easyv2v.text
     easyv2v._clock
+    easyv2v._lazy
     easyv2v.audio
 forbidden_modules =
     easyv2v.testing

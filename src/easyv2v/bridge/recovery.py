@@ -43,11 +43,12 @@ class Recovery:
         self._correct = profile.on_false_claim == "correct"
         self._phrases: list[tuple[float, str]] = []        # promises and claims since the last exchange: when, what
         self._turns = 0
-        self._recovered = 0
+        self._recovered: list[tuple[str, int]] = []        # task, and how many hand-offs it had when a rule fired
         self._warned = False
 
     def on_caller_settled(self, view: ConversationView, now: float) -> None:
         """Rules 1, 2 and 4 (6.7). On duplex: every caller turn that is not a backchannel is a task."""
+        self._warn_if_often()
         self._turns += 1
         turn = _newest_caller_turn(view)
         if not self._on or turn is None or not self._uncovered(turn):
@@ -195,13 +196,20 @@ class Recovery:
 
     def _fired(self, task_id: str, rule: str) -> None:
         self._runtime.emit(HandoffRecovered(task_id=task_id, rule=rule, cause=task_id))
-        self._recovered += 1
-        if not self._warned and self._turns >= _OFTEN and self._recovered * _OFTEN > self._turns:
-            self._warned = True
-            self._runtime.emit(Problem(
-                code="recovery_often", fatal=False,
-                message=f"{self._recovered} of {self._turns} caller turns were never handed over by the voice model. The "
-                        "delegation wording is the usual cause: run `easyv2v explain never-handed-over`"))
+        self._recovered.append((task_id, len(self._ledger.get(task_id).provider_ids)))
+
+    def _warn_if_often(self) -> None:
+        """Looks at the turns before this one: until the caller speaks again, a late hand-off is still adopted."""
+        never = sum(len(self._ledger.get(id).provider_ids) <= had for id, had in self._recovered)
+        if self._warned or self._turns < _OFTEN or never * _OFTEN <= self._turns:
+            return
+        self._warned = True
+        late = len(self._recovered) - never
+        self._runtime.emit(Problem(
+            code="recovery_often", fatal=False,
+            message=f"{never} of {self._turns} caller turns were never handed over by the voice model"
+                    f"{f' ({late} more were handed over late)' if late else ''}. The delegation wording is the usual cause: "
+                    "run `easyv2v explain never-handed-over`"))
 
 
 def _newest_caller_turn(view: ConversationView) -> Turn | None:

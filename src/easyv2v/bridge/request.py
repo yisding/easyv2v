@@ -78,6 +78,10 @@ class RequestBuilder:
         """Does our transcript hold caller words the agent has not seen?"""
         return any(turn.who == "caller" and turn.text.strip() for _, turn in _after(view, self._seen))
 
+    def _start_over(self) -> None:
+        """The next run gets a new thread, which remembers nothing."""
+        self._ran, self._first = _Mark(), True
+
     def _take(self, view: ConversationView) -> None:
         """The words so far belong to a task that is settled or past changing: no later request repeats them."""
         self._taken = self._seen = _mark(view)
@@ -99,8 +103,8 @@ class RequestBuilder:
         return " ... ".join(turn.text.strip() for _, turn in kept)
 
     def _facts(self, view: ConversationView) -> dict[str, str]:
-        shared = getattr(view.facts, "shared", None)
-        facts = {name: str(value) for name, value in view.facts.items() if shared is None or name in shared}
+        shared = getattr(view.facts, "shared", ())         # a plain mapping does not say: then nothing is
+        facts = {name: str(value) for name, value in view.facts.items() if name in shared}
         facts |= {item.key: item.text for item in view.in_force if type(item) is Note and item.key}
         answers: Mapping[str, str | None] = {task.id: task.answer for task in view.tasks}
         return facts | {f"never heard by the caller (answer of task {id})": answers[id] or "" for id in sorted(self._gave_up)}

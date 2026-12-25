@@ -17,7 +17,7 @@ under "Integration decisions" at the end.
 - Stand-ins are deliberately not the spec's behaviour. Wrapper stand-ins return '<name> ' plus their arguments, not the texts of 5.10; plan() returns one plausible plan per directive kind regardless of the row; lower() emits one bare op per batch; the audio stand-ins handle PCM16 only (G.711 only as silence, nearest-sample rate change); detect() accepts only a Brain or a registered adapter. Tests in other packages must assert on what their own code passed in, not on stand-in text, and each owner's own tests must not use the stand-in for its own functions. A stand-in steps aside as soon as the real body exists.
 - A module first imported while a stand-in fixture is active keeps the stand-in after that test (it bound the name during the test). The effect lasts only while the real function is a stub; import the modules under test at the top of the test file to avoid it.
 - resolve('openai/gpt-live-1.2') and the other shipped names construct the adapter, so they raise NotImplementedError until WP6/WP7 land. Tests elsewhere must pass a VoiceModel object (StubModel, later ScriptedVoiceModel). Also: the scripted turn-based row cannot be resolved against a twilio transport (E103: no mulaw 8 kHz to pcm16 24 kHz path), which follows from the table and the conversion paths as written.
-- Carried forward from the WP0a conformance review and still true: error(code, **context) accepts message= and fix= to replace the registry text until WP0b fills the registry; the Deps and Memory aliases live in brains/protocol.py and are re-exported by easyv2v.brains; testing/vox.py is over its section-4 size budget; Bridge and RequestBuilder take no patience argument.
+- Carried forward from the WP0a conformance review and still true: error(code, **context) accepts message= and fix= to replace the registry text until WP0b fills the registry; the Deps and Memory aliases live in brains/protocol.py and are re-exported by easyv2v.brains; Bridge and RequestBuilder take no patience argument.
 
 ## Readings of the contract sections
 
@@ -25,7 +25,6 @@ under "Integration decisions" at the end.
 - 5.8 against section 9: the 5.8 block places the aliases Deps, Memory and Chat in `easyv2v/brains/__init__.py`, but section 9's list for easyv2v.brains omits them. They are now exported lazily in addition to the section 9 names.
 - 5.16: `error(code, **context)` has no documented way to carry a message. The frozen files pass `message=` and `fix=`, which replace the registry text. WP0b owns errors.py and must keep this; a foundation test pins it.
 - 5.8 against section 4: `BrainTask.render()` is in an L1 file, but task rendering is `prompts/text.render_task`, an L3 module. It is called by name inside the method, so import-linter sees no edge.
-- Section 4: the 60-line budget for testing/vox.py cannot be met with what 8.3 requires. The owner should raise the budget or accept the overage.
 - 5.5: the code block shows the eight internal directive kinds with empty bodies, while the prose and test_internal_kinds_trust_is_fixed require fixed retry and trust. The source follows the prose. `retry=0` on ReofferLine and IdleLine, and `lifetime="once"` on StopOrder, are a reading.
 - 5.14: the type rule gives plain float for `_ms` and `_at` fields, but four timing fields can be unknown. They are `float | None = None`, and ProviderNotice.code is `str | None`.
 - 5.3: cells with no printed grade are stored as design. n/a cells store the nearest row's value with a source starting "n/a: ", and `Resolved.setup()` sends None for them. 'configurable' turn-based cells keep conservative defaults.
@@ -64,7 +63,6 @@ under "Integration decisions" at the end.
 
 ## Open points handed to later packages
 
-- testing/vox.py is 125 lines against a budget of 60 (ceiling 75), so WP0a misses the per-file size gate on this one file. A readable rewrite lands near 90 lines, so I left the tested codec alone.
 - test_profile_and_row_combine_by_and cannot test the real AND: no WP0a code combines the two flags, and Resolved does not carry the profile. It proves that profile and row stay independent and that each can switch the feature off. WP3 must test the real sweep and re-offer.
 - NOTICE now states that EasyCat belongs to the same copyright holder. I inferred that from the previous NOTICE and the spec's word 'sibling'; the owner should confirm it and say whether a repository URL belongs there.
 - Shipped model names (for example "openai/gpt-live-1.2") cannot be resolved until WP6 and WP7 implement the adapter constructors. Until then tests must pass a VoiceModel or use register_model.
@@ -130,7 +128,7 @@ No signature changed. Each is written into the section named.
 - `PlayedText` confidence is MEDIUM when both the anchor and caller silence are missing; LOW only for the listed reasons and for text on rows without times or ids that may belong to the fenced sentence before it.
 - `player.cut()` and `close()` also end a playing clip; after `clip_done` the EXCLUSIVE claim stays until released or expired. The hold counts from when a frame is due to play. `play_clip` raises E404 or E103 before anything is stopped.
 - An OFFSET edge comes only from `on_audio` and `on_generation_ended`; when frames just stop, `producing` turns false after 250 ms. The session ends the player's open generation when the link is lost, and passes caller transcripts to the player.
-- `serve()` raises E204 for a non-loopback host without `token=` in every mode. `Caller.quiet(for_s=)` is caller silence; `says()` without `over=True` first waits for 300 ms without the voice.
+- `serve()` raises E204 for a non-loopback host without `token=`, and in Twilio mode on every host without `auth_token=` or `token=`. Without a token the browser mode answers 403 on `/` and `/ws` when the `Host` header does not name this computer. `Caller.quiet(for_s=)` is caller silence; `says()` without `over=True` first waits for 300 ms without the voice.
 
 ### Steering, prompts, oversight
 
@@ -151,17 +149,18 @@ No signature changed. Each is written into the section named.
 - A failed or unknown write is not run again for the same arguments in the same task. At the 3 s cap of the commit guard a plain write proceeds and an irreversible tool is denied. `after_heard` clips lock `any_stage` tools too. A tool with `ends_call` ends the call after success.
 - A question with `timeout_s == 20.0` uses `BridgePolicy.question_timeout_s`. `revise()` on an ended task reopens it as SETTLING.
 - On function-call rows, after LOST, or on a new link, the re-offer sends the fenced answer again; `ReofferLine` is used only on delegation rows on the same link. Receipts travel as `AnswerWork(form="receipt")` with the JSON of `receipt_object()`.
+- Two equal calls of one step: the newer one runs, and `run()` of the older raises `ToolRefused` ("made twice"). A provider request that equals an earlier one follows that task, and shares its keys, only when its answer was not heard.
 - Overlapping voice-tool calls share one task. A second hand-off with no new words while an answer is held is closed with the "revised" sentence and the answer leaves on the older id. Each id is closed exactly once.
 - A claim with no completed write behind it is unbacked, also in the agent's own answer (5.1).
 - The default status label is `running <tool>`. `ScriptedBrain` goes on after a refused `Call`.
-- `ToolControl.ABORT`: admission is one step without waiting. A synchronous gate or confirm function decides inline, also in an asynchronous node or a ToolNode (the private `Gateway._admit_now`); whatever still waits, an approver included, is refused and ends the run.
+- `ToolControl.ABORT`: admission is one step without waiting. A synchronous gate or confirm function decides inline, also in an asynchronous node or a ToolNode (the private `Gateway._admit_now`); whatever still waits, an approver included, is refused with a `ToolDenied` event (rule `timeout`) and ends the run.
 - `allow_ungated=` names are left out of `BrainInfo.ungated`. `question=` of `LangGraph()` may return a `Question`. `stateless()` uses the private `_windowed(turns)` of a built brain.
-- Surface beyond the class listings: `Gateway.ask(task_id, revision, question, *, tool=None, arguments=None)`, `Approvals.on_asking`, `TaskLedger.set_request`, the mutable `revision` of `for_task()`, the attributes `Bridge.patience / language / to_loop`, `Results.language`, `RequestBuilder.stages / language`.
+- Surface beyond the class listings: `Gateway.ask(task_id, revision, question, *, tool=None, arguments=None)`, `Approvals.on_asking`, `TaskLedger.set_request`, the mutable `revision` of `for_task()`, the attributes `Bridge.patience / language`, `Results.language`, `RequestBuilder.stages / language`.
 
 ### Session and journal
 
 - Wire records are written only with `EASYV2V_WIRE=1`; `rehearse()` and the demo set it.
-- The session keeps `Session._journal`, `_hooks` and the overridable `_parts()`; it sets `journal.clock` and `journal.fences`, gives the uplink `deaf=`, and calls `Results.on_floor` and `gateway.on_floor` after every input. `LinkPort` has `fenced_ms`.
+- The session keeps `Session._journal`, `_hooks` and the overridable `_parts()`; it sets `journal.clock` and `journal.fences`, gives the uplink `deaf=`, and calls `Results.on_floor` and `gateway.on_floor` after every input. `LinkSupervisor` has `fenced_ms`; `Core` uses it directly.
 - Journal names beyond the first list of 5.15 (`setup`, `usage`, `wire_out`, `wire_in`, `unsent`, `stale_conn`, `late_words`, `answered_by_voice`, `status_reoffered`, `handler_failed`, `internal`) are now listed there.
 - `assistant_started` is journaled when the first voiced frame is played. `hold_changed` milliseconds are increments.
 - A greeting counts as observed when anything is said in its window; its word count follows a short greeting.
@@ -174,6 +173,7 @@ No signature changed. Each is written into the section named.
 - Bidi: a standalone `ReplaceTools` and a `CallerTurn` are E402 (7.4). After `goAway` a close with 1000, 1001 or 1008 is expired/now. The start timeout is 10 s on both Gemini wires.
 - Live Interactions: 1007 after `created` is transient/now with `resumable=False`. The language sent with a voice follows the session (`en-US` for English or none).
 - GPT-Live: an error before `session.started` is E302, except a non-fatal `server_error` (E301); `session.closed` before the start is E304 for content, E301 for a lost or expired connection. An ack without `client_event_id` settles the oldest waiting op of its channel.
+- A redirect of the provider socket is not followed: HTTP 3xx on the upgrade is E302. A key that no header can carry is E201, without its value. The websockets library logs to `easyv2v.websockets.client` and `.server`, fixed at INFO.
 - `OpRejected(..., "work_withdrawn")` names the answer inside a batch, or the op itself for a single answer.
 - A probe module exports the tuple `PROBES`. `ProbeContext.session()` returns a session that is not started and passes every option to `Session`; `caller_audio()` is pcm16 at 24 kHz.
 
@@ -182,13 +182,14 @@ No signature changed. Each is written into the section named.
 - `rehearse()` uses the transport of its own `Caller`; without a journal path of the app it writes the journal to a temporary directory that is removed when the rehearsal ends.
 - `acts=` takes `unprompted_via`, `untrusted_unprompted_via`, `correction_via`, `greeting_via`, `stage_via`, `rule_cuts_speech`. `yield_ms` applies in full only with the quirk `yields_slowly`. `obedience=0.0` still speaks the answer to its own hand-off.
 - The `assert_every_*` functions pass when there was nothing to check; `assert_receipt` and `assert_tool_ran` compare exact counts. `run_scenario` rates are `missed_handoffs`, `unheard_answers`, `false_claims`, `forced_sends`.
-- `VoiceApp()` itself raises only E101, E102, E106, E111 and E112; everything else is raised by `session()`, `run()` and `serve()` and listed by `check()`. `VoiceApp._options` holds the options as given.
+- `VoiceApp()` itself raises only E101, E102, E106, E111 and E112; everything else is raised by `session()`, `run()` and `serve()` and listed by `check()`. With several blocking problems `run()` and `serve()` raise the first and carry the others as notes. `VoiceApp._options` holds the options as given.
 - `cli/demo.py` and `cli/replay.py` each define `run(args) -> Output`.
 
 ## Known limits
 
 What v0.1 does not do, or does only roughly. None of these makes a receipt, a told state or a report claim more than
-the evidence.
+the evidence, with one exception: `conveys` does not notice a negation ("was not approved" for "was approved").
+Give `expect=` where that matters.
 
 ### Not verified against the real thing
 
@@ -199,12 +200,15 @@ the evidence.
 
 ### Language and text
 
-- Phrase tables (stop words, yes/no, promises, claims, farewells) exist for English only. In another language the phrase checks are off, every spoken confirmation counts as a no (W111), and `conveys` uses numbers and names.
+- Phrase tables (stop words, yes/no, promises, claims, farewells) exist for English only. In another language the phrase checks are off, every spoken confirmation counts as a no (W111), and `conveys` uses numbers and names. Number words are not known there: a line whose number was not heard as digits ends `inconclusive`, not `failed`, and is not repeated.
 - The token estimate is conservative by design but unproven against a tokenizer. Instruction and seed token limits are not checked before connecting; an oversize prompt is refused by the provider (E302).
+- `conveys` compares numbers in one spelling each. It knows "15:00" and "three pm", "09:30" and "nine thirty", but not "half past four", "twelve fifty" for $12.50, an ISO date read aloud, or "a day" for "1 day", and not a name that is written in one word and spoken in two. The line is then said once more.
 - Thai is not split into words, so word matching is weak there.
 
 ### Tools and agents
 
+- When a framework pauses for an approval, a `gate` on that tool that allows it answers in place of the caller: a `confirm=` on the same rule is then not asked. A tool that easyv2v itself calls asks both.
+- A `confirm=` template for a tool inside a framework agent is checked only in the call: a wrong parameter name denies the call.
 - An adapter of your own that uses `admit()` and `finished()` without `run()` gets no protection against two equal calls in one step: both are allowed.
 - An agent whose framework can only be stopped (LangGraph and LangChain graphs under the tripwire) cannot wait: a write within 700 ms of caller speech, an asynchronous gate, a spoken confirmation or an approver that waits is refused, and the refusal ends the run. Inside such a tool there is no `ToolCall`, so no idempotency key.
 - Approvals by keypad and approvals on an open speaker (`echo="open"`) are not supported.
@@ -215,7 +219,7 @@ the evidence.
 
 ### Timing and evidence
 
-- Whether caller words came after a hand-off is decided by arrival time; provider transcript times are not used for it (`Bridge.to_loop` is not supplied).
+- Whether caller words came after a hand-off is decided by arrival time; provider transcript times are not used for it.
 - On the duplex row late text of a fenced sentence can be credited to the next one: one word at LOW confidence in about 1 of 3,000 stress calls. A stale progress report can under-claim heard text by up to 100 ms. When frames are lost inside a segment the count of heard words holds but the words may differ.
 - On rows without transcript times (both Gemini models), text is placed by its arrival. Late words of a speech that was silenced before any of its text had come can be credited to the next speech. When the text lags by more than the pause between two speeches, words that were heard can be reported as unheard.
 - `MonitorTripped.escaped_ms` of an asynchronous monitor covers only the newest piece of text, so it can be too low. What the caller heard is in the report.
@@ -229,9 +233,11 @@ the evidence.
 - `Turn.started_at` is loop time while `Event.at` is session time.
 - "Explained" silence accepts any line heard since the caller's last words while a task is open. `recovery_missed` is a keyword heuristic and misses paraphrases. A reply that is never matched to a caller turn is not counted as missing in the first-word figure.
 
+- After `generationComplete` a monitor on Bidi sees late text only at `turnComplete`, `interrupted` or a tool call.
+
 ### Operations
 
-- An unauthenticated socket can hold a call slot for up to 10 s. Per-call bookkeeping is not trimmed during a call.
+- An unauthenticated socket can hold a call slot for up to 10 s. Per-call bookkeeping is not trimmed during a call, and the conversation view is built again for each piece of transcript, so its cost grows with the length of the call.
 - `check()` and `easyv2v doctor` validate against the local transport only; option errors of `serve()` appear after the banner.
 - The live console prints a silence when it ends and has no "holding the answer" line.
 - `rehearse()` sets the running loop through a private asyncio function; nested rehearsals are unsupported. `vox.decode` joins a repeated word across two utterances unless the encoder alternates.

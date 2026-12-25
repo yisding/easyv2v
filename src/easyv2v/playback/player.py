@@ -68,6 +68,7 @@ class _Speech:
     start_at: float = 0.0                                  # not written before this (the reserve)
     heard_from: float | None = None                        # when its first sample was due: the hold counts from here
     passed: int = 0                                        # characters a hold-mode monitor has passed
+    checked: int = 0                                       # as many of them as were really checked
 
 
 @dataclass(slots=True)
@@ -83,13 +84,20 @@ class _Chunk:
 
 @dataclass(slots=True)
 class _Playing:
-    """The clip that is being played."""
+    """The clip that is being played. It is converted as it plays: a long one would stop the audio of every call."""
     clip: Clip
     owner: str
     claim: Claim
-    pcm: bytes
     mark: str
-    at: int = 0                                            # bytes written
+    converter: Resampler
+    total: int                                             # samples in the transport's rate; exact once all is converted
+    taken: int = 0                                         # bytes of the clip that were converted
+    ready: bytes = b""                                     # converted, not yet written
+    written: int = 0                                       # samples
+
+    @property
+    def converted(self) -> bool:
+        return self.taken >= len(self.clip.pcm)
 
 
 class Player:
@@ -271,16 +279,17 @@ class Player:
     def play_clip(self, clip: Clip, owner: str, now: float) -> Claim:
         # EXCLUSIVE claim; model audio is fenced meanwhile;
         # the clip's last frame is written with a mark
-        converter = Resampler(clip.format, self._out)
-        pcm = converter.feed(clip.pcm) + converter._drain()
+        converter = Resampler(clip.format, self._out)      # E103 before anything is stopped
         if not clip.pcm:
             raise error("E404", message=f"the clip {clip.id!r} has no audio", clip=clip.id)
         self.cut(owner, now)
-        length = len(pcm) / self._out.sample_width / self._out.rate
-        claim = self.gate.claim(ClaimKind.EXCLUSIVE, owner, now=now, ttl_s=length + CLIP_GRACE_S)
+        total = len(clip.pcm) // clip.format.sample_width
+        if clip.format.rate != self._out.rate:             # at most: the filter ends a little after the last sample
+            total = total * self._out.rate // clip.format.rate + self._out.rate * FRAME_MS // 1000
+        claim = self.gate.claim(ClaimKind.EXCLUSIVE, owner, now=now, ttl_s=total / self._out.rate + CLIP_GRACE_S)
         self._marks += 1
-        self._clip = _Playing(clip, owner, claim, pcm, f"clip{self._marks}")
-        self.ledger._begin_clip(clip.id, clip.text, len(pcm) // self._out.sample_width)
+        self._clip = _Playing(clip, owner, claim, f"clip{self._marks}", converter, total)
+        self.ledger._begin_clip(clip.id, clip.text, total)
         return claim
 
     def stop_clip(self, owner: str, now: float) -> Cut:
@@ -302,11 +311,13 @@ class Player:
         # the last owner out removes the delay in the next silence
         self._holds.discard(owner)
 
-    def pass_text(self, segment: int, chars: int) -> None:
+    def pass_text(self, segment: int, chars: int, *, checked: int | None = None) -> None:
         # a hold-mode monitor has passed this much transcript
-        """`chars`: counted from the start of the segment's transcript."""
+        """`chars`: counted from the start of the segment's transcript. `checked`: how many of them a check has really seen;
+        the rest was let through because its check failed or came too late, and counts as released unchecked."""
         if speech := self._speeches.get(segment):
             speech.passed = max(speech.passed, chars)
+            speech.checked = max(speech.checked, chars if checked is None else checked)
 
     def resume_at_next_dip(self) -> None:
         # the resume rule (6.5): a dip >= resume_dip_ms starts a new segment
@@ -491,15 +502,28 @@ class Player:
         return wrote, underrun
 
     def _write_clip(self, playing: _Playing, frame: int) -> int:
-        pcm = playing.pcm[playing.at:playing.at + frame]
-        if not pcm or not self.gate.admits(0, playing.owner):
+        if not self.gate.admits(0, playing.owner):
             return 0
-        playing.at += len(pcm)
-        ends = playing.at >= len(playing.pcm)
+        self._convert(playing, frame)
+        pcm, playing.ready = playing.ready[:frame], playing.ready[frame:]
+        if not pcm:
+            return 0
+        ends = playing.converted and not playing.ready
         cursor = self._transport.write(self._ramped(pcm)[0], mark=playing.mark if ends else None)
-        width = self._out.sample_width
-        self.ledger.clip_written(playing.clip.id, len(pcm) // width, cursor, len(playing.pcm) // width)
-        return len(pcm) // width
+        samples = len(pcm) // self._out.sample_width
+        playing.written += samples
+        self.ledger.clip_written(playing.clip.id, samples, cursor, playing.total)
+        return samples
+
+    def _convert(self, playing: _Playing, frame: int) -> None:
+        """Have more than one frame ready, or everything: the last frame carries the mark, so it must be known as such."""
+        source, step = playing.clip.pcm, playing.clip.format.bytes_for(FRAME_MS)
+        while len(playing.ready) <= frame and not playing.converted:
+            playing.ready += playing.converter.feed(source[playing.taken:playing.taken + step])
+            playing.taken += step
+            if playing.converted:
+                playing.ready += playing.converter._drain()
+                playing.total = playing.written + len(playing.ready) // self._out.sample_width
 
     def _write(self, parts: list[_Chunk]) -> int:
         if not parts:
@@ -586,7 +610,8 @@ class Player:
             if not passed and self._hold_timeout == "drop":
                 self._time_out(speech, now)
                 return False
-            self._unchecked += 0.0 if passed else self._out_ms(self._size(chunk))
+            if not passed or not self.ledger._passed(speech.number, chunk.position, speech.checked):
+                self._unchecked += self._out_ms(self._size(chunk))
         if self._waiting_since is not None:
             self._added += (now - self._waiting_since) * 1000
             self._waiting_since = None
@@ -620,7 +645,7 @@ class Player:
         playing, self._clip = self._clip, None
         if playing:
             self.gate.release(playing.claim)
-            flushed += (len(playing.pcm) - playing.at) // self._out.sample_width
+            flushed += playing.total - playing.written
         return self._clear(now, self._segment, self._out_ms(flushed))
 
     def _clear(self, now: float, segment: int, flushed_ms: float) -> Cut:

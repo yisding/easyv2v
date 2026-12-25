@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import copy
+import importlib.metadata
+import json
 import re
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from easyv2v import errors
-from easyv2v.errors import EasyV2VError, error, explain
+from easyv2v.errors import EasyV2VError, add_extras, error, explain
 from tests.foundation import spec
 
 SOURCE = Path(errors.__file__).parent
@@ -96,3 +101,18 @@ def test_error_text_is_safe_to_print() -> None:
     assert made.message.count("\n") == 0 and str(made).splitlines()[1].startswith("Fix: use a value")      # one line each
     assert "count=3" in made.message and "nothing" not in made.message and made.context["nothing"] is None
     assert str(EasyV2VError("EASYV2V_E404", "m", "f", {"k": 1})) == "EASYV2V_E404: m\nFix: f\nRun `easyv2v explain E404`"
+
+
+@pytest.mark.parametrize("origin, prefix, command", [
+    (None, "/app/.venv", 'uv add "easyv2v[local,aec]"'),
+    ({"url": "file:///src/easy%20v2v"}, "/src/easy v2v/.venv", "uv sync --inexact --extra local --extra aec"),
+    ({"url": "file:///src/easyv2v"}, "/app/.venv", 'uv add "easyv2v[local,aec] @ /src/easyv2v"'),
+    ({"url": "https://example.org/v.git", "vcs_info": {"vcs": "git"}}, "/app/.venv",
+     'uv add "easyv2v[local,aec] @ git+https://example.org/v.git"')])
+@pytest.mark.skipif(sys.platform == "win32", reason="the paths of this test are POSIX paths")
+def test_the_command_for_an_extra_fits_how_easyv2v_was_installed(origin: dict[str, Any] | None, prefix: str, command: str,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    text = None if origin is None else json.dumps(origin)
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: SimpleNamespace(read_text=lambda file: text))
+    monkeypatch.setattr(sys, "prefix", prefix)
+    assert add_extras("local", "aec") == command

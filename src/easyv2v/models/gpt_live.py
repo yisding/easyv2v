@@ -12,7 +12,7 @@ from easyv2v import _clock
 from easyv2v.errors import EasyV2VError, error
 from easyv2v.models import gpt_live_wire as wire
 from easyv2v.models.protocol import Disconnected, GoingAway, ModelEvent, ModelOp, Notice, OpAcked, OpRejected, WorkCall
-from easyv2v.models.socket import SocketClosed, WireEngine, open_websocket
+from easyv2v.models.socket import SocketClosed, WireEngine, checked_key, open_websocket
 from easyv2v.models.table import model_row
 
 if TYPE_CHECKING:
@@ -28,7 +28,7 @@ _BASE_URL = "wss://api.openai.com/v1"
 _PATH = "/live/sessions"
 _START_TIMEOUT_S = 12.0
 _EAGERNESS = ("low", "medium", "high")
-_RETRY_STATUS = (408, 425, 429)                            # of a refused upgrade; the others below 500 stay refused
+_RETRY_STATUS = (408, 425, 429)                            # of a refused upgrade; the others below 500, and redirects, stay refused
 
 
 class GPTLive:
@@ -113,7 +113,7 @@ class GPTLive:
     def _key(self) -> str:
         key = (self._api_key or os.environ.get(_KEY) or "").strip()
         if key:
-            return key
+            return checked_key(key, _KEY)
         others = [name for name in _OTHER_KEYS if os.environ.get(name)]
         found = f" ({' and '.join(others)} found, but that key is for another provider)" if others else ""
         raise error("E201", missing=_KEY, message=f"{self.name} needs {_KEY}, which is not set{found}",
@@ -126,7 +126,7 @@ def _lost(closed: SocketClosed | None) -> EasyV2VError:
     """The connection that never became a session. E301 is worth another attempt, E302 is not."""
     code, reason = (closed.code, closed.reason) if closed is not None else (None, "")
     refused = any(fatal in reason for fatal in wire.FATAL) or (
-        code is not None and 400 <= code < 500 and code not in _RETRY_STATUS)
+        code is not None and 300 <= code < 500 and code not in _RETRY_STATUS)
     about = f"{code or 'no connection'}{f': {reason}' if reason else ''}"
     if refused:
         return error("E302", status=code, message=f"GPT-Live refused the connection ({about})")

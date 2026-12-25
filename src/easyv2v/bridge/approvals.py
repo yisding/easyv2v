@@ -25,11 +25,19 @@ if TYPE_CHECKING:
     from easyv2v.steering.receipts import Receipt
     from easyv2v.types import TaskRecord
 
-_REPLY = "approvals:reply"
-_YES_WORDS = 8                                             # a longer utterance is never a plain yes
+_REPLY = "approvals:reply"                                 # the window for a reply
+_READ = "approvals:read"                                   # the reply may be complete by then
 _FINISH_SPEAKING_S = 5.0                                   # a reply that began inside the window may still end after it
+_TICK_S = 0.001                                            # less than this is a rounding error, not a wait
 _DEFAULT_WINDOW_S = Question("").timeout_s                 # left at its default, BridgePolicy.question_timeout_s applies
 _CAN_ASK = frozenset({TaskStatus.SETTLING, TaskStatus.RUNNING, TaskStatus.ASKING})
+
+
+@dataclass(slots=True, eq=False)
+class _Said:
+    """A caller utterance that has ended. Its last words may still be on their way."""
+    text: str
+    voiced_at: float
 
 
 @dataclass(slots=True, eq=False)
@@ -45,7 +53,8 @@ class _Asked:
     heard_at: float | None = None
     speaking_since: float | None = None                    # start of a caller utterance that has not ended
     extended: bool = False
-    said: list[tuple[str, float, float]] = field(default_factory=list)     # text, started at, last voiced at
+    said: dict[float, _Said] = field(default_factory=dict)     # by the time it started
+    words_at: float = float("-inf")                        # when the newest words came
 
     @property
     def text(self) -> str:
@@ -82,20 +91,30 @@ class Approvals:
 
     def on_caller_words(self, text: str, started_at: float, now: float) -> bool:
         """True while a question is open: the words are buffered, not forwarded."""
-        if self._open is None:
+        asked = self._open
+        if asked is None:
             return False
-        if self._open.speaking_since is None:
-            self._open.speaking_since = started_at
+        asked.words_at = now
+        said = asked.said.get(started_at)
+        if said is not None:                               # the end of an utterance whose sound ended before
+            said.text += text
+            self._judge(asked, now)
+        elif asked.speaking_since is None:
+            asked.speaking_since = started_at
         return True
 
     def on_utterance_end(self, text: str, started_at: float, now: float) -> bool:
-        """True: consumed as a reply, or discarded because it began before the question was heard."""
+        """True: consumed as a reply, or discarded because it began before the question was heard. Comes again for the same
+        utterance when some of its words arrived after its sound had ended, with all of its text."""
         asked = self._open
         if asked is None:
             return False
         floor = self._runtime.floor()
         asked.speaking_since = None
-        asked.said.append((text, started_at, now if floor.caller_talking else now - floor.caller_quiet_s))
+        if started_at in asked.said:
+            asked.said[started_at].text = text
+        else:
+            asked.said[started_at] = _Said(text, now if floor.caller_talking else now - floor.caller_quiet_s)
         self._judge(asked, now)
         return True
 
@@ -124,10 +143,14 @@ class Approvals:
 
     def on_timer(self, name: str, now: float) -> None:
         asked = self._open
-        if name != _REPLY or asked is None or asked.heard_at is None:
+        if asked is None or asked.heard_at is None:
+            return
+        if name == _READ:
+            self._judge(asked, now)
             return
         since = asked.speaking_since
-        if since is not None and since >= asked.heard_at and not asked.extended:
+        replying = (since is not None and since >= asked.heard_at) or self._reply_so_far(asked)
+        if replying and not asked.extended:
             asked.extended = True
             self._runtime.arm(_REPLY, _FINISH_SPEAKING_S)
         else:
@@ -160,7 +183,7 @@ class Approvals:
 
     def _put(self, asked: _Asked, *, bound: bool = True) -> None:
         """Hand the question to the delivery engine, for the first time or again."""
-        self._runtime.disarm(_REPLY)
+        self._stop_waiting()
         asked.heard_at, asked.extended = None, False
         asked.said.clear()
         line = asked.question.text
@@ -193,28 +216,70 @@ class Approvals:
 
     # ---- the reply ----
     def _judge(self, asked: _Asked, now: float) -> None:
-        while asked is self._open and asked.heard_at is not None and asked.said:
-            text, started_at, voiced_at = asked.said.pop(0)
-            if min(started_at, voiced_at) < asked.heard_at or not words.normalise(text):
-                continue                                   # began too early, or the caller's own audio was silent
-            kind = self._read(asked.question, text)
-            if kind == "unclear" and asked.clarify > 0:
-                asked.clarify -= 1
-                self._put(asked)
-            else:
-                self._close(asked, Reply(kind, text))
+        """A no counts at once. Anything else is read when the caller has finished: the transcript lags the sound, and the
+        words still missing may turn "yes" into "yes, cancel"."""
+        text = self._reply_so_far(asked)
+        if asked is not self._open or not text:
+            return
+        kind = self._read(asked, text)
+        if kind != "no":
+            if asked.speaking_since is not None:           # read again when that utterance ends
+                return
+            wait = self._until_complete(asked, now)
+            if wait > _TICK_S:
+                self._runtime.arm(_READ, wait)
+                return
+        if kind == "unclear" and asked.clarify > 0:
+            asked.clarify -= 1
+            self._put(asked)
+        else:
+            self._close(asked, Reply(kind, text))
 
-    def _read(self, question: Question, text: str) -> Literal["yes", "no", "text", "unclear"]:
-        if question.kind == "open":
+    def _reply_so_far(self, asked: _Asked) -> str:
+        """What the caller has said since the question was heard. Not what began too early, and not what the transcript puts
+        where the caller's own audio was silent."""
+        heard_at = asked.heard_at
+        if heard_at is None:
+            return ""
+        said = [item.text.strip() for began, item in asked.said.items() if min(began, item.voiced_at) >= heard_at]
+        return " ".join(text for text in said if words.normalise(text))
+
+    def _until_complete(self, asked: _Asked, now: float) -> float:
+        """How long until the caller has been quiet, and their transcript too, for as long as a write waits for."""
+        floor = self._runtime.floor()
+        quiet = 0.0 if floor.caller_talking else floor.caller_quiet_s
+        return max(self._policy.write_quiet_ms / 1000 - quiet,
+                   asked.words_at + self._row.behaviour.settle_quiet_ms.value / 1000 - now)
+
+    def _read(self, asked: _Asked, text: str) -> Literal["yes", "no", "text", "unclear"]:
+        if asked.question.kind == "open":
             return "text"
-        stop = words.stop_phrase(text, self._language, self._policy.stop_phrases)
-        verdict = words.yes_no(text, self._language)
-        if stop == "only":
-            return "no"
-        if verdict == "yes" and (stop != "none" or len(words.normalise(text).split()) > _YES_WORDS
-                                 or words.trailing_question(text, self._language) is not None):
-            return "unclear"
-        return verdict
+        verdict = words.reply_to(asked.text, text, self._language, self._policy.stop_phrases)
+        return "unclear" if verdict == "yes" and self._says_more(asked, text) else verdict
+
+    def _says_more(self, asked: _Asked, text: str) -> bool:
+        """Does a yes ask something, or name what the question did not? "Yes, Thursday" is no yes to "Shall I book Friday?"."""
+        rest = words.normalise(words.number_words_to_digits(text, self._language)).split()
+        while rest and self._agrees(rest[:1]):
+            rest = rest[1:]
+        if words.trailing_question(" ".join(rest), self._language) is not None:
+            return True
+        asked_about = words.number_words_to_digits(" ".join((asked.text, *asked.values)), self._language)
+        known = {word.removesuffix("'s") for word in words.normalise(asked_about).split()}
+        return any(word.removesuffix("'s") not in known and words.has_content_word(word, self._language)
+                   and not self._agrees([word]) and not self._part_of_a_yes(word, rest)
+                   for word in words.key_words(text, self._language))
+
+    def _agrees(self, some: Sequence[str]) -> bool:
+        return words.yes_no(" ".join(some), self._language) == "yes"
+
+    def _part_of_a_yes(self, word: str, said: list[str]) -> bool:
+        """Is it in a short phrase that is a yes only with it ("of course", "that works")?"""
+        for start in range(len(said)):
+            for phrase in (said[start:start + 2], said[start:start + 3]):
+                if word in phrase and self._agrees(phrase) and not self._agrees([other for other in phrase if other != word]):
+                    return True
+        return False
 
     def _close(self, asked: _Asked, reply: Reply) -> None:
         if asked in self._queue:
@@ -222,7 +287,7 @@ class Approvals:
         was_open = asked is self._open
         if was_open:
             self._open, self._replied = None, reply.kind if reply.kind in ("yes", "no", "text") else ""
-            self._runtime.disarm(_REPLY)
+            self._stop_waiting()
             if asked.receipt is not None and asked.receipt.state is ReceiptState.HELD:
                 asked.receipt.withdraw("the question was closed")
             if self._ledger.get(asked.task_id).status is TaskStatus.ASKING:
@@ -234,6 +299,10 @@ class Approvals:
         if was_open:
             self._changed(asked, f"the question was closed: {reply.kind}")
             self._open_next()
+
+    def _stop_waiting(self) -> None:
+        self._runtime.disarm(_REPLY)
+        self._runtime.disarm(_READ)
 
     def _changed(self, asked: _Asked, why: str) -> None:
         record = self._ledger.get(asked.task_id)

@@ -166,6 +166,17 @@ def test_batched_receipts_share_their_acknowledgement() -> None:
     assert [note.state for note in notes] == [S.ACKED] * 3
 
 
+def test_a_rejected_directive_is_not_in_force() -> None:
+    for connected in (True, False):                         # with and without the store that keeps what is in force
+        desk = Desk()
+        note = desk.open(d.Guide("Offer no refunds.", lifetime="session"))
+        desk.book.in_force = (lambda receipt_id: True) if connected else None
+        desk.add(note, E.WRITTEN)
+        assert note.in_force
+        desk.add(note, E.REJECTED, text="too long")
+        assert note.state is S.REFUSED and not note.in_force and not note.withdraw()
+
+
 def test_retry_keeps_one_receipt() -> None:
     desk = Desk()
     fallback = d.Say(CLIP)

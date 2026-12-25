@@ -62,13 +62,16 @@ def matches(pattern: str, *, window: Window = Window()) -> Expect:
 
 
 def conveys(text: str, *, language: str = "en", window: Window = Window()) -> Expect:
-    """At least half of the key words of `text`, in one utterance. The default for Tell."""
+    """Every number and name of `text`, and at least half of its other key words, in one utterance. The default for Tell."""
     def match(heard: str) -> bool:
         said = _loose(heard, language)
         keys = {_loose(word, language) for word in _text.key_words(text, language)}
         if not keys:
             return len(said.split()) >= _FEW_WORDS
-        return sum(key in said for key in keys) >= _CONTENT_SHARE * len(keys)
+        values = {_loose(word, language) for word in _text.key_values(text, language)}
+        others = keys - values
+        return (all(value in said for value in values)
+                and sum(key in said for key in others) >= _CONTENT_SHARE * len(others))
 
     return Expect(f"conveys {text!r}", match, window=window)
 

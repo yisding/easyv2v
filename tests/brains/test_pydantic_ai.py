@@ -10,15 +10,19 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from easyv2v.app import VoiceApp
 from easyv2v.brains.protocol import Question, Reply
 from easyv2v.brains.pydantic_ai import PydanticAI
 from easyv2v.bridge.approvals import Approvals
 from easyv2v.bridge.gateway import Gateway
 from easyv2v.bridge.ledger import TaskLedger
 from easyv2v.errors import EasyV2VError
+from easyv2v.events import ToolDenied
 from easyv2v.profiles import BALANCED, BridgePolicy
 from easyv2v.steering.stages import StageMachine
 from easyv2v.testing.brain import Ask, Call
+from easyv2v.testing.rehearse import rehearse
+from easyv2v.testing.script import on_caller
 from easyv2v.tools import Allow, Replayed, ToolSpec
 from easyv2v.types import TaskStatus
 from easyv2v.view import bind_call, current_call, unbind_call
@@ -310,7 +314,7 @@ async def test_pydantic_ai_steer_feature_detected(monkeypatch: pytest.MonkeyPatc
         entered.set()
         await go.wait()
         return "Friday it is."
-    script = Script(slow, "Thursday it is.", "Hello.")
+    script = Script(slow, "Thursday it is.")
     brain = PydanticAI(make_agent(script))
     thread = await brain.open("c1")
     change = make_brain_task("make it Thursday", revision=2, first=False)
@@ -318,11 +322,26 @@ async def test_pydantic_ai_steer_feature_detected(monkeypatch: pytest.MonkeyPatc
     assert await thread.steer(change) is False             # nothing runs
     running = asyncio.ensure_future(run(thread, make_brain_task(), FakeBrainContext()))
     await entered.wait()
-    assert await thread.steer(change) is True              # even in its last model request
+    steered = asyncio.ensure_future(thread.steer(change))
+    await asyncio.sleep(0.01)
+    assert not steered.done()                              # 6.6: until a request carries the words, the run can write nothing
     go.set()
-    assert (await running).text == "Thursday it is."
+    assert (await running).text == "Thursday it is."       # even in its last model request
+    assert await steered is True
     assert any("make it Thursday" in text for text in script.seen())
     assert await thread.steer(change) is False
+
+    async def fails(_: Any) -> str:
+        entered.set()
+        await asyncio.sleep(0.01)
+        raise RuntimeError("line dropped")
+    entered.clear()
+    script.steps = [fails]
+    running = asyncio.ensure_future(run(thread, make_brain_task(first=False), FakeBrainContext()))
+    await entered.wait()
+    assert await thread.steer(change) is False             # the run ended without reading it
+    with pytest.raises(RuntimeError):
+        await running
 
     monkeypatch.delattr(pydantic_ai.RunContext, "enqueue")
     old = PydanticAI(make_agent(script))
@@ -403,3 +422,33 @@ def test_another_object_is_refused() -> None:
     with pytest.raises(EasyV2VError) as raised:
         PydanticAI(object())
     assert raised.value.code == "EASYV2V_E104"
+
+
+def test_a_write_decided_before_the_new_words_is_refused() -> None:
+    """The caller changes the day while a model request is in flight. Its answer books the old day."""
+    booked: list[str] = []
+
+    async def model(history: list[Any], info: Any) -> Any:
+        said = " ".join(str(part.content) for message in history for part in message.parts
+                        if isinstance(part, messages.UserPromptPart))
+        day = "Saturday" if "Saturday" in said else "Friday"
+        tried = [part.args["day"] for message in history for part in message.parts if isinstance(part, messages.ToolCallPart)]
+        await asyncio.sleep(6)
+        part = messages.TextPart("Done.") if day in tried else messages.ToolCallPart("book", {"day": day})
+        return messages.ModelResponse(parts=[part])
+
+    async def book(day: str) -> str:
+        booked.append(day)
+        return f"booked {day}"
+    brain = PydanticAI(pydantic_ai.Agent(function.FunctionModel(model), tools=[book]))
+    script = [on_caller("Friday").hands_off(), on_caller("Saturday").hands_off()]
+    with rehearse(VoiceApp("You are a receptionist.", agent=brain, journal=False), agent=brain, script=script) as call:
+        call.caller_says("please book Friday")
+        call.run_for(2.5)
+        call.caller_says("no, make it Saturday")
+        call.run_for(40)
+        task, = call.report.tasks
+        assert booked == ["Saturday"]
+        assert [(action.arguments["day"], action.status, action.revision) for action in task.actions
+                if action.status != "denied"] == [("Saturday", "ok", 2)]
+        assert [event.rule for event in call.events(ToolDenied)] == ["stale"]

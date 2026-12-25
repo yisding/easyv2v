@@ -78,6 +78,24 @@ def test_every_verb_builds_its_directive() -> None:
     assert desk.runtime.posted == [Issued(at=100.0, receipt_id=receipt.id) for receipt in desk.opened]
 
 
+def test_a_wrong_argument_raises_at_the_call_site() -> None:
+    desk = Desk()
+    steer: Any = desk.steer
+    wrong: list[tuple[Any, str]] = [
+        (lambda: steer.say("x", exact="check"), "'checked'"), (lambda: steer.say(5, exact="checked"), "str or Clip"),
+        (lambda: steer.tell("x", when="Now"), "'soon', 'now'"), (lambda: steer.note("x", when="later"), "'soon', 'now'"),
+        (lambda: steer.guide("x", lifetime="stages"), "'once', 'stage', 'session'"), (lambda: steer.tell(None), "str"),
+        (lambda: steer.tell("x", expect="free"), "Expect"), (lambda: steer.tell("x", otherwise="y"), "Directive"),
+        (lambda: steer.tell("x", otherwise=Tell("y", when="Now")), "'soon', 'now'"),       # type: ignore[arg-type]
+        (lambda: steer.tell("x", min_strength="native"), "Strength"), (lambda: steer.silence(until="next"), "'resume'"),
+        (lambda: steer.correct("x", clip="y"), "Clip"), (lambda: steer.issue(Note(5)), "str")]     # type: ignore[arg-type]
+    for call, fix in wrong:
+        with pytest.raises(EasyV2VError) as caught:
+            call()
+        assert caught.value.code == "EASYV2V_E101" and fix in str(caught.value), fix
+    assert desk.opened == [] and desk.runtime.posted == []
+
+
 def test_say_text_without_speaker_raises_e404() -> None:
     desk = Desk()
     with pytest.raises(EasyV2VError) as caught:

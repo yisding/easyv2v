@@ -30,16 +30,21 @@ _TRY_AGAIN_LATER, _NOT_ALLOWED = 1013, 1008                # WebSocket close cod
 _LARGEST_MESSAGE = 1 << 17                                 # 2.7 s of 24 kHz audio
 
 _log = logging.getLogger(__name__)
+_websockets_log = logging.getLogger("easyv2v.websockets.server")
+_websockets_log.setLevel(logging.INFO)                     # at DEBUG, websockets writes every request line, and tokens with it
 
 
 async def serve(mode: Literal["browser", "twilio"], on_call: OnCall, *, host: str = "127.0.0.1", port: int = 8765,
                 token: str | None = None, max_calls: int = 10, **transport_options: Any) -> None:
     # serves until cancelled: builds one transport per accepted call and awaits on_call(transport).
-    # E204 for a non-loopback host without a token; calls beyond max_calls are refused
+    # E204 for a non-loopback host without a token, and for "twilio" without auth_token or token;
+    # calls beyond max_calls are refused
     """mode "browser": GET / is the playground page and /ws its WebSocket; with a token, /ws needs ?token=, which the
-    page passes on from its own address (the page itself holds no secret and is served without it).
+    page passes on from its own address (the page itself holds no secret and is served without it). Without a token the
+    page and its socket answer only at a loopback address.
     mode "twilio": GET /twiml is the voice webhook (HTTP GET, not POST) and /twilio the media stream. transport_options:
     auth_token, the Twilio auth token, turns the signature check on; without it `token` must be in the webhook's query.
+    One of the two is required on every host, because Twilio needs a public address.
     public_url, for example "https://voice.example.com", is where Twilio reaches us, when the Host header does not say.
     GET /health answers in both modes."""
     if mode not in _OPTIONS:
@@ -50,9 +55,12 @@ async def serve(mode: Literal["browser", "twilio"], on_call: OnCall, *, host: st
                         fix=f"it takes {', '.join(sorted(_OPTIONS[mode])) or 'none'}")
     if not token and not _is_loopback(host):
         raise error("E204", host=host)
+    if mode == "twilio" and not token and not transport_options.get("auth_token"):
+        raise error("E204", message="Twilio mode has neither auth_token= nor token=, so anybody who finds the public address "
+                    "could start calls", fix='pass auth_token=os.environ["TWILIO_AUTH_TOKEN"]')
     desk = _Desk(mode, on_call, token or None, max_calls, **transport_options)
     async with listen(desk.handle, host, port, process_request=desk.answer, compression=None, close_timeout=1.0,
-                      max_size=_LARGEST_MESSAGE) as server:
+                      max_size=_LARGEST_MESSAGE, logger=_websockets_log) as server:
         await server.serve_forever()
 
 
@@ -67,7 +75,7 @@ class _Desk:
     def __init__(self, mode: str, on_call: OnCall, token: str | None, max_calls: int, *, auth_token: str | None = None,
                  public_url: str | None = None) -> None:
         self._mode, self._on_call, self._token, self._max_calls = mode, on_call, token, max_calls
-        self._auth_token, self._public_url = auth_token, public_url.rstrip("/") if public_url else None
+        self._auth_token, self._public_url = auth_token or None, public_url.rstrip("/") if public_url else None
         self._calls = 0
         self._stream_tokens = twilio.StreamTokens()
 
@@ -79,6 +87,9 @@ class _Desk:
         full = self._calls >= self._max_calls
         if getattr(request, "method", "GET") != "GET":     # before websockets 15 only GET gets this far
             return connection.respond(405, "Only GET is answered. Set the Twilio voice webhook to HTTP GET.\n")
+        if self._mode == "browser" and url.path in ("/", "/ws") and not self._addressed_here(request):
+            return connection.respond(403, "Without a token this server answers only at http://localhost and http://127.0.0.1. "
+                                           "Start it with token=... to use another address.\n")
         match self._mode, url.path:
             case _, "/health":
                 state = {"status": "ok", "mode": self._mode, "calls": self._calls, "max_calls": self._max_calls}
@@ -111,6 +122,17 @@ class _Desk:
 
     def _knows_token(self, query: Mapping[str, str]) -> bool:
         return self._token is None or hmac.compare_digest(self._token.encode(), query.get("token", "").encode())
+
+    def _addressed_here(self, request: Request) -> bool:
+        """A page can point its own name at 127.0.0.1 (DNS rebinding) and would then pass for our page. Only a token, or a
+        host name that cannot be given away, tells the two apart."""
+        if self._token is not None:
+            return True
+        try:
+            hosts = [urlsplit(f"//{host}").hostname for host in request.headers.get_all("Host")]
+        except ValueError:
+            return False
+        return len(hosts) == 1 and hosts[0] is not None and _is_loopback(hosts[0])
 
     @staticmethod
     def _same_origin(request: Request) -> bool:

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import itertools
 import json
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pytest
 
@@ -391,6 +392,31 @@ async def test_the_staged_session_reads_pops_and_clears_like_the_real_one() -> N
     assert (await again.get_items(), await again.pop_item(), book.items) == ([], None, [1, 2, 6])
     await again.commit()
     assert book.items == []
+
+
+async def test_a_compaction_session_learns_the_last_response() -> None:
+    """compaction_mode="previous_response_id" cannot work without it."""
+    class Compacting(Notebook):
+        told: ClassVar[list[Any]] = []
+
+        async def run_compaction(self, args: Any = None) -> None:
+            self.told.append((args, len(self.items)))
+    responses = []
+
+    class Numbered(testing.ScriptedModel):  # type: ignore[misc]
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            responses.append(dataclasses.replace(await super().get_response(*args, **kwargs), response_id=f"resp_{len(responses)}"))
+            return responses[-1]
+    for store in (None, False):
+        responses.clear()
+        agent = make_agent(model=Numbered([[testing.function_call("look", {}, call_id="c1")], [testing.assistant_message("Nine.")]]),
+                           tools=[function_tool(lambda: "nine", name_override="look")],
+                           model_settings=agents.ModelSettings(store=store))
+        book = Compacting()
+        await run(await OpenAIAgents(agent, session_factory=lambda _, book=book: book).open("c1"), make_brain_task(),
+                  FakeBrainContext())
+        expected = {"response_id": "resp_1"} | ({} if store is None else {"store": store})
+        assert book.told.pop() == (expected, 4)
 
 
 def test_a_live_session_is_refused() -> None:

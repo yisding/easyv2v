@@ -80,4 +80,7 @@ The voice can therefore still talk as if in the old stage. It can say that somet
 
 `ToolRule(any_stage=True)` opens a tool in every stage. Pass `end_call` among your tools to let the agent hang up in any stage.
 
-A tool name that does not exist is an error at startup (E107), and so are stages with an agent whose tools easyv2v cannot see (E108).
+Where the agent lists its tools, a tool name that does not exist is an error at startup (E107). A plain function does not list
+them: the startup notes then name the tools that could not be checked, and a call of a tool with a similar name is reported
+once as the problem `unknown_tool`. Stages with an agent whose tools easyv2v cannot see, and stages or confirming rules that
+name a tool which passes no gate, are errors (E108).

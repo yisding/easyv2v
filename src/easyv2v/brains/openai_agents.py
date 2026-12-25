@@ -110,7 +110,8 @@ class _OpenAIThread:
             result = await Runner.run(agent, state, **options)
         yield _framework_answer(result.final_output)
         if staged is not None and ctx.current:             # a cancelled, failed or superseded run never gets here
-            await _settled(staged.commit())
+            settings = result.last_agent.model_settings.resolve(getattr(brain.run_config, "model_settings", None))
+            await _settled(staged.commit(result.last_response_id, settings.store))
 
     async def steer(self, task: BrainTask) -> bool:
         return False
@@ -153,7 +154,9 @@ class _StagedSession:
     async def clear_session(self) -> None:
         self._added, self._popped, self._cleared = [], 0, True
 
-    async def commit(self) -> None:
+    async def commit(self, response_id: str | None = None, store: bool | None = None) -> None:
+        """`response_id`: the last response of the run, which a session may use to compact its history. `store`: does the
+        server keep it? None: the default."""
         from agents.memory import OpenAIConversationsSession, is_openai_responses_compaction_aware_session
 
         if self._cleared:
@@ -169,7 +172,8 @@ class _StagedSession:
         if items:
             await self._real.add_items(items)
         if is_openai_responses_compaction_aware_session(self._real):
-            await self._real.run_compaction()              # its own threshold decides; the runner saw only this object
+            known: Any = {"response_id": response_id} | ({} if store is None else {"store": store})
+            await self._real.run_compaction(known)         # its own threshold decides; the runner saw only this object
 
 
 # ---- the gate --------------------------------------------------------------------------------------------

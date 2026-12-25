@@ -11,12 +11,16 @@ from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
+from websockets.exceptions import ConnectionClosed, InvalidHeader, InvalidStatus, WebSocketException
+
+from easyv2v.errors import error
 
 if TYPE_CHECKING:
     from easyv2v.models.protocol import WireTap
 
 _log = logging.getLogger("easyv2v")
+_websockets_log = logging.getLogger("easyv2v.websockets.client")
+_websockets_log.setLevel(logging.INFO)            # at DEBUG, websockets writes every handshake header, and the key with them
 _OPEN_TIMEOUT_S = 15.0                            # a backstop: an adapter's own start timeout (12 s, E301) comes first
 _CLOSE_TIMEOUT_S = 2.0                            # how long the peer may take to confirm our close
 _FLUSH_S = 1.0                                    # how long close() waits for control frames that are still queued
@@ -84,17 +88,37 @@ def _closed(error: ConnectionClosed) -> SocketClosed:
     return SocketClosed(1006, error.sent.reason if error.sent else "the connection was lost")   # ours: "keepalive ..."
 
 
+class _Direct(connect):
+    """Follows no redirect: websockets would send the key along to the other host. No provider uses one."""
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        return exc
+
+
 async def open_websocket(url: str, headers: Mapping[str, str]) -> JsonSocket:
     """The default Connector: a real websocket whose text and binary frames are UTF-8 JSON, without a size limit or
-    compression. An adapter given connector=None calls this one. Every failure to open raises SocketClosed."""
+    compression. An adapter given connector=None calls this one. Every failure to open raises SocketClosed, a redirect
+    included; its text never holds the value of a header."""
+    for name, value in headers.items():                    # websockets before 17 sends any value, a line break included
+        if not (value.isascii() and value.isprintable()):
+            raise SocketClosed(None, f"InvalidHeader: the header {name}")
     try:
-        return _WebSocket(await connect(url, additional_headers=dict(headers), max_size=None, compression=None,
-                                        open_timeout=_OPEN_TIMEOUT_S, close_timeout=_CLOSE_TIMEOUT_S))
+        return _WebSocket(await _Direct(url, additional_headers=dict(headers), max_size=None, compression=None,
+                                        open_timeout=_OPEN_TIMEOUT_S, close_timeout=_CLOSE_TIMEOUT_S, logger=_websockets_log))
     except InvalidStatus as refused:
         body = bytes(refused.response.body or b"").decode("utf-8", "replace").strip()
         raise SocketClosed(refused.response.status_code, body[:300] or refused.response.reason_phrase) from refused
+    except InvalidHeader as invalid:                       # its text holds the value, which can be the key
+        raise SocketClosed(None, f"{type(invalid).__name__}: the header {invalid.name}") from None
     except (OSError, WebSocketException) as failed:        # TimeoutError is an OSError
         raise SocketClosed(None, f"{type(failed).__name__}: {failed}".rstrip(": ")) from failed
+
+
+def checked_key(key: str, name: str) -> str:
+    """The provider key, or E201 when no header can carry it. The message does not show it."""
+    if key.isascii() and key.isprintable() and " " not in key:
+        return key
+    raise error("E201", missing=name, message=f"the value of {name} (or api_key=) is no key: it holds a space, a line break or a "
+                "character that is not ASCII, such as a typographic quote", fix=f"copy the key again, and nothing else, into {name}")
 
 
 def _elided(value: Any) -> Any:

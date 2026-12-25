@@ -30,6 +30,7 @@ from easyv2v.testing.loop import VirtualTimeLoop
 from easyv2v.text import did_you_mean
 from easyv2v.transports.memory import PCM24, MemoryTransport
 from probes.api import Probe, ProbeResult
+from probes.arms import ENOUGH, least
 from probes.speech import IDLE_CLOSE_S, READER, CallerSpeech, loud
 
 CACHE = Path(__file__).parent / ".cache"
@@ -43,16 +44,16 @@ class RunContext:
     """Implements ProbeContext: builds each session, counts it, and keeps its journal."""
     def __init__(self, model: str, *, dry_run: bool, limit: int | None = None, folder: Path = CACHE,
                  say: Callable[[str], None] = print) -> None:
-        self.dry_run, self.sessions, self.measured_model = dry_run, 0, ""
-        self._model, self._limit, self._folder, self._say = model, limit, folder, say
+        self.dry_run, self.limit, self.sessions, self.measured_model = dry_run, limit, 0, ""      # limit: --sessions
+        self._model, self._folder, self._say = model, folder, say
         self._lines: dict[Session, MemoryTransport] = {}
         self._connectors: list[Any] = []
         self._speech = CallerSpeech(folder / "speech", model, self._reader)
 
     async def session(self, **session_options: Any) -> Session:
         """Not started. `transport=` and `model=` are the probe's own, where it gives them."""
-        if self._limit is not None and self.sessions >= self._limit:
-            raise error("E501", message=f"--sessions {self._limit} is used up", fix="allow more sessions")
+        if self.limit is not None and self.sessions >= self.limit:
+            raise error("E501", message=f"--sessions {self.limit} is used up", fix="allow more sessions")
         self.sessions += 1
         line = session_options.setdefault("transport", MemoryTransport())
         model = session_options.pop("model", None) or self._model
@@ -171,6 +172,10 @@ def _agreed(chosen: Sequence[Probe], counts: Sequence[int], args: argparse.Names
         total += cost
         say(f"{probe.id}  {probe.question}\n" + "\n".join(f"    {arm}" for arm in probe.arms))
         say(f"    {count} of {probe.sessions} sessions, about {cost:.2f} USD")
+        needed = least([int(arm[1]) for arm in map(re.compile(r": (\d+) sessions").search, probe.arms) if arm])
+        if count < needed:
+            say(f"    Too few: every arm gets the same share, and one with fewer than {ENOUGH} sessions gives no verdict. "
+                f"Pass --sessions {needed} at least, or expect \"inconclusive\"")
     say(f"Estimate: {total:.2f} USD, plus one short session the first time, to have the caller's lines read. "
         "It is an estimate: your provider's bill decides.")
     if total > args.max_usd:

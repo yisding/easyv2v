@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import replace
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Callable, Mapping
+from dataclasses import fields, replace
+from typing import TYPE_CHECKING, Literal, get_args
 
 from easyv2v.errors import error
 from easyv2v.session.ports import AppCommand, Issued
 from easyv2v.steering import planner
-from easyv2v.steering.directives import Correct, Guide, Note, Say, Silence, Tell
+from easyv2v.steering.directives import (
+    Clip,
+    Correct,
+    Directive,
+    Expect,
+    Guide,
+    Lifetime,
+    Note,
+    Say,
+    Silence,
+    Tell,
+    When,
+)
 from easyv2v.steering.receipts import Plan, Receipt, Route
 from easyv2v.types import LatencyClass, LatencyCost, Strength
 
 if TYPE_CHECKING:
-    from easyv2v.audio.formats import Clip
     from easyv2v.models.capabilities import ModelRow
     from easyv2v.profiles import Profile
     from easyv2v.session.ports import Runtime
-    from easyv2v.steering.directives import Directive, Expect, Lifetime, When
     from easyv2v.steering.planner import PlanContext
     from easyv2v.steering.receipts import ReceiptBook
 
@@ -62,6 +72,7 @@ class Steering:
             min_strength: Strength = Strength.ADVISORY, exact: Literal["guaranteed", "checked"] = "guaranteed",
             interruptible: bool = True) -> Receipt:
         # raises EASYV2V_E404 for a guaranteed str with no speaker
+        check_directive(Say(line, exact=exact))
         if exact == "guaranteed" and (isinstance(line, str) or not line.pcm) and not self._context().has_speaker:
             raise error("E404", message="say() was given words without audio, and there is no speaker= to make it",
                         fix='pass a Clip with audio, configure speaker=, or ask the model to read it with exact="checked"')
@@ -82,7 +93,9 @@ class Steering:
                                  min_strength=min_strength, clip=clip))
 
     def issue(self, directive: Directive) -> Receipt:
-        """What every verb above calls. A problem that depends on the situation never raises: the receipt is REFUSED."""
+        """What every verb above calls. A wrong argument raises E101. A problem that depends on the situation never raises:
+        the receipt is REFUSED."""
+        check_directive(directive)
         directive = self._with_lifetime(directive)
         plan = _CLOSED if self.closed and directive.work_id is None else self.plan(directive)   # an owed answer passes
         runtime, now = self._session, self._session.now
@@ -107,6 +120,7 @@ class Steering:
 
     def _ask(self, directive: Directive) -> Receipt:
         """A verb. A min_strength that nothing on this model could ever reach is a programming error, so it raises."""
+        check_directive(directive)
         if directive.min_strength > Strength.ADVISORY:
             directive = self._with_lifetime(directive)
             best = planner.plan(directive, self._row, self._profile,
@@ -129,6 +143,30 @@ class Steering:
         if plan is not _CLOSED:
             self._session.post(AppCommand(at=now, name="adopt_receipt", args={"receipt": receipt}))
         return receipt
+
+
+_CHOICES: Mapping[str, tuple[str, ...]] = {
+    "when": get_args(When), "lifetime": get_args(Lifetime), "exact": ("guaranteed", "checked"),
+    "until": ("next_onset", "resume")}
+_TYPES: Mapping[str, tuple[type, ...]] = {                  # None is allowed where it is the default
+    "text": (str,), "line": (str, Clip), "reason": (str,), "expect": (Expect,), "otherwise": (Directive,), "clip": (Clip,),
+    "key": (str,), "min_strength": (Strength,), "retry": (int,), "max_wait_s": (int, float)}
+
+
+def check_directive(directive: Directive) -> None:
+    """Raise E101 for an argument that nothing could be done with: it would be dropped, or fail in the middle of the call."""
+    verb = type(directive).__name__.lower()
+    for field in fields(directive):
+        value, choices = getattr(directive, field.name), _CHOICES.get(field.name)
+        if choices is not None and value not in choices:
+            raise error("E101", message=f"{verb}: {field.name}={value!r} is not known",
+                        fix=f"use one of {', '.join(map(repr, choices))}")
+        types = _TYPES.get(field.name)
+        if types is not None and not isinstance(value, types) and not (value is None and field.default is None):
+            raise error("E101", message=f"{verb}: {field.name}= is {type(value).__name__} {value!r}",
+                        fix=f"pass {' or '.join(kind.__name__ for kind in types)}")
+    if directive.otherwise is not None:
+        check_directive(directive.otherwise)
 
 
 class _DefaultRetry(int):

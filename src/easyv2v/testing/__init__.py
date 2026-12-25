@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from easyv2v._lazy import lazy
 
 if TYPE_CHECKING:
     from easyv2v.testing.asserts import (
@@ -62,21 +63,8 @@ _EXPORTS: dict[str, str] = {
     "easyv2v.testing.rehearse": "rehearse",
     "easyv2v.testing.scenario": "run_scenario",
 }
-_HOME = {name: module for module, names in _EXPORTS.items() for name in names.split()}
+__getattr__, __dir__, _HOME = lazy(__name__, _EXPORTS)
 __all__ = list(_HOME)
-
-
-def __getattr__(name: str) -> Any:
-    module = _HOME.get(name)
-    if module is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(importlib.import_module(module), name)
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    return sorted({*globals(), *__all__})
 
 
 class _Package(ModuleType):

@@ -6,6 +6,7 @@ import pytest
 
 from easyv2v.audio.formats import AudioFormat, Clip
 from easyv2v.audio.pcm import rms
+from easyv2v.audio.resample import Resampler
 from easyv2v.errors import EasyV2VError
 from easyv2v.models.protocol import Transcript
 from easyv2v.playback.gate import ClaimKind
@@ -911,3 +912,40 @@ def test_a_claim_with_no_time_left_is_no_error() -> None:
     rig.idle(20)
     assert rig.player.gate.state() == "open"
     assert rig.player.duck("barge_in", rig.now, ttl_s=-1.0).deadline == rig.now
+
+
+@pytest.mark.parametrize("out", [PCM24, MULAW8, AudioFormat("pcm16", 16_000)])
+def test_a_long_clip_is_converted_as_it_plays(out: AudioFormat, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Converting it in one step would stop the audio of every call on the loop, and delay the cut."""
+    clip = make_clip(" ".join(["this call is recorded"] * 20))
+    whole = Resampler(clip.format, out)
+    expected = whole.feed(clip.pcm) + whole._drain()
+    rig = Rig(out=out)
+    rig.say("one two")
+    fed: list[int] = []
+    feed = Resampler.feed
+
+    def counted(self: Resampler, pcm: bytes) -> bytes:
+        fed.append(len(pcm))
+        return feed(self, pcm)
+    monkeypatch.setattr(Resampler, "feed", counted)
+    rig.player.play_clip(clip, "say:r1", rig.now)
+    assert not fed and len(rig.transport.clears) == 1
+    rig.step()
+    assert sum(fed) < len(clip.pcm) / 50
+    while rig.step().clip_done is None:
+        assert rig.now < 60.0
+    assert bytes(rig.transport.epochs[-1].pcm) == expected
+    assert sum(fed) == len(clip.pcm) and rig.player.ledger.clip_heard(clip.id) == 1.0
+
+
+def test_a_clip_that_cannot_be_played_stops_nothing() -> None:
+    rig = Rig()
+    rig.say("one two")
+    with pytest.raises(EasyV2VError, match="E404"):
+        rig.player.play_clip(Clip("words", b"", PCM24), "say:r1", rig.now)
+    with pytest.raises(EasyV2VError, match="E103"):
+        rig.player.play_clip(Clip("words", bytes(960), AudioFormat("alaw", 44_100)), "say:r1", rig.now)
+    rig.say("three")
+    rig.idle(200)
+    assert not rig.transport.clears and rig.truth == "one two three"

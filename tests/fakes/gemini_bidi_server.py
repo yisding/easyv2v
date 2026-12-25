@@ -315,7 +315,8 @@ class FakeBidiServer(GeminiFake):
 
     status: turnComplete carries interactionStatus. reorder_text: a realtimeInput.text is processed before a clientContent
     sent just ahead of it. ignore_context_update: accept contextUpdate and do nothing. prefix: put before every tool name.
-    snake: send snake_case keys. transcribe: send input transcriptions."""
+    snake: send snake_case keys. transcribe: send input transcriptions. late_words: the transcript of so many last words of
+    each generation comes after its generationComplete."""
     supported = frozenset({
         "slow_start", "start_error", "reject_op", "drop_link", "drop_after_write", "expire", "mute_transcript",
         "late_transcript", "garble", "skip_handoff", "late_handoff", "empty_handoff", "duplicate_work",
@@ -324,8 +325,8 @@ class FakeBidiServer(GeminiFake):
 
     def __init__(self, rules: Sequence[Rule] = (), faults: Sequence[Fault] = (), *, status: bool = True,
                  reorder_text: bool = False, ignore_context_update: bool = False, prefix: str = "", snake: bool = False,
-                 transcribe: bool = True) -> None:
-        self.reorder_text = reorder_text
+                 transcribe: bool = True, late_words: int = 0) -> None:
+        self.reorder_text, self.late_words = reorder_text, late_words
         super().__init__(rules, faults)
         self.status, self.ignore_context_update = status, ignore_context_update
         self.prefix, self.snake, self.transcribe = prefix, snake, transcribe
@@ -364,6 +365,7 @@ class BidiCall(FakeCall):
         self._repeat: str | None = None
         self._minimal = True
         self._speaking = False
+        self._late = ""                                    # text of the generation that is still to come
         self._ahead_s = 0.0
 
     # ---- receiving ----
@@ -574,11 +576,13 @@ class BidiCall(FakeCall):
             transcript = False
         garbled = self.server.due("garble") is not None
         self.unfinished = self._speaking = True
-        for word in words:
+        for left, word in zip(range(len(words), 0, -1), words, strict=True):
             pcm = b"\x00\x10" * (OUT.rate * WORD_MS // 1000) if garbled else speech(word)
             await self.send({"serverContent": {"modelTurn": {"role": "model", "parts": [
                 {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(pcm).decode()}}]}}})
-            if transcript and not garbled:
+            if transcript and left <= self.server.late_words:
+                self._late += word + " "
+            elif transcript and not garbled:
                 await self.send({"serverContent": {"outputTranscription": {"text": word + " "}}})
             await asyncio.sleep(WORD_MS / BURST / 1000)
         self._ahead_s = len(words) * WORD_MS * (1 - 1 / BURST) / 1000
@@ -588,6 +592,9 @@ class BidiCall(FakeCall):
         if self._speaking:
             await self.send({"serverContent": {"generationComplete": True}})
             self._speaking = False
+            if self._late:
+                await self.send({"serverContent": {"outputTranscription": {"text": self._late}}})
+                self._late = ""
         if status != "IDLE" and not self.server.status:
             return                                         # without the field nothing would tell this from the end
         await asyncio.sleep(self._ahead_s)

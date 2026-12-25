@@ -149,7 +149,6 @@ class Receipt:
         self._evidence: tuple[Evidence, ...] = ()
         self._attempt_from = 0                             # evidence before this index belongs to earlier attempts
         self._ops: tuple[str, ...] = ()                    # the wire operations of this attempt
-        self._batch: tuple[Receipt, ...] = ()              # other receipts that left in the same operations
         self._timing = SteerTiming(issued)
         self._written_at = issued                          # of this attempt; timing.sent is the first one
         self._spoken_to_at: float | None = None            # when the newest utterance after a placement began
@@ -207,6 +206,8 @@ class Receipt:
     @property
     def in_force(self) -> bool:
         # lifetime, separate from delivery
+        if self.state is ReceiptState.REFUSED:             # the model never got it
+            return False
         ask = self._book.in_force if self._book is not None else None
         return self._lives if ask is None else ask(self.id)
 
@@ -281,7 +282,7 @@ class Receipt:
         except Exception as failure:                       # the app's code: it must not break the step that settled us
             if self._book is None:
                 raise
-            self._book._problem(self, failure)
+            self._book._problem(self, "on_settled", f"{type(failure).__name__}: {failure}")
 
     def _next_change(self) -> asyncio.Future[None]:
         waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -402,7 +403,7 @@ class ReceiptBook:
         self._runtime = runtime
         self._receipts: dict[str, Receipt] = {}
         self._open: dict[str, Receipt] = {}
-        self._by_op: dict[str, str] = {}
+        self._by_op: dict[str, list[str]] = {}             # operation -> the receipts that left in it
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def open(self, directive: Directive, plan: Plan, now: float) -> Receipt:
@@ -432,18 +433,15 @@ class ReceiptBook:
 
     def bind_ops(self, receipt_id: str, op_ids: Sequence[str]) -> None:
         """Receipts bound to the same operations share their acknowledgements and rejections."""
-        receipt = self._receipts[receipt_id]
-        receipt._ops = tuple(op_ids)
-        first = next((self._by_op[op_id] for op_id in op_ids if op_id in self._by_op), None)
-        if first is None:
-            self._by_op.update(dict.fromkeys(op_ids, receipt_id))
-        elif first != receipt_id:
-            leader = self._receipts[first]
-            if receipt not in leader._batch:
-                leader._batch += (receipt,)
+        self._receipts[receipt_id]._ops = tuple(op_ids)
+        for op_id in op_ids:
+            sharing = self._by_op.setdefault(op_id, [])
+            if receipt_id not in sharing:
+                sharing.append(receipt_id)
 
     def by_op(self, op_id: str) -> str | None:
-        return self._by_op.get(op_id)
+        """The first receipt of an operation. An acknowledgement recorded for it counts for all of them."""
+        return next(iter(self._by_op.get(op_id, ())), None)
 
     def record(self, receipt_id: str, evidence: Evidence) -> ReceiptState:
         """Add evidence and return the state it leads to.
@@ -452,9 +450,10 @@ class ReceiptBook:
         the directive has retries left, the receipt has not ended yet: the caller goes on with retry(), or ends it
         with close()."""
         receipt = self._receipts[receipt_id]
-        if evidence.kind in (EvidenceKind.ACKED, EvidenceKind.REJECTED):
-            for other in receipt._batch:
-                self._record(other, evidence)
+        if evidence.kind in (EvidenceKind.ACKED, EvidenceKind.REJECTED) and receipt._ops:
+            sharing = self._by_op[receipt._ops[0]]
+            for other in sharing[1:] if sharing[0] == receipt_id else ():
+                self._record(self._receipts[other], evidence)
         return self._record(receipt, evidence)
 
     def close(self, receipt_id: str, state: ReceiptState, why: str, now: float) -> None:
@@ -480,20 +479,9 @@ class ReceiptBook:
     def _unbind(self, receipt: Receipt) -> None:
         """The operations of the attempt that ended are no longer this receipt's: a late acknowledgement or rejection
         of one must not count for the next attempt. Receipts that shared them still get theirs."""
-        heir = receipt._batch[0] if receipt._batch else None
         for op_id in receipt._ops:
-            leader = self._receipts.get(self._by_op.get(op_id, ""))
-            if leader is None:
-                continue
-            if leader is not receipt:
-                leader._batch = tuple(other for other in leader._batch if other is not receipt)
-            elif heir is None:
-                del self._by_op[op_id]
-            else:
-                self._by_op[op_id] = heir.id
-        if heir is not None:
-            heir._batch += tuple(other for other in receipt._batch[1:] if other not in heir._batch)
-        receipt._ops, receipt._batch = (), ()
+            self._by_op[op_id].remove(receipt.id)
+        receipt._ops = ()
 
     def open_receipts(self) -> tuple[Receipt, ...]:
         return tuple(self._open.values())
@@ -604,9 +592,9 @@ class ReceiptBook:
         begun = receipt._spoken_to_at is not None and receipt._spoken_to_at >= receipt._written_at
         return not begun and (floor.speech_owed or silent)
 
-    def _problem(self, receipt: Receipt, failure: Exception) -> None:
-        self._runtime.emit(Problem(code="on_settled", message=f"{type(failure).__name__}: {failure}", fatal=False,
-                                   cause=receipt.id))
+    def _problem(self, receipt: Receipt, code: str, message: str) -> None:
+        """Code of the app that belongs to a receipt has failed."""
+        self._runtime.emit(Problem(code=code, message=message, fatal=False, cause=receipt.id))
 
 
 def _is_checked(directive: Directive) -> bool:
@@ -634,7 +622,7 @@ def _because(receipt: Receipt, state: ReceiptState) -> str:
         if violation is not None:
             return f"this must not happen, and it did: {violation.text}"
         times = f"handed over {receipt.attempts} times" if receipt.attempts > 1 else "handed over"
-        return f"{times}, but nothing like it was heard"
+        return f"{times}, but " + (f'the caller heard "{last.text}" instead' if last.text else "nothing like it was heard")
     if state is ReceiptState.REFUSED:
         return f"the provider rejected it: {last.text or 'no reason given'}"
     return {

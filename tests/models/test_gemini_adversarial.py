@@ -391,6 +391,16 @@ async def test_li_start_times_out_after_10_s(resume: str | None) -> None:
     await connector.aclose()
 
 
+@pytest.mark.parametrize("key", ["sk-s3cret\u201d", "sk-s3cret\nOTHER=1", "sk-s3cret OTHER", "sk-s3cret\x7f"])
+async def test_a_gemini_key_that_no_header_can_carry_is_refused_and_not_shown(key: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", key)
+    connector = MemoryConnector(FakeBidiServer().serve)
+    for model, setup in ((GeminiLive(connector=connector), bidi_setup()), (GeminiDuplex(connector=connector), duplex_setup())):
+        with pytest.raises(EasyV2VError) as caught:
+            await model.connect(setup, tap=no_tap, conn=1)
+        assert caught.value.code == "EASYV2V_E201" and "s3cret" not in str(caught.value) and connector.calls == []
+
+
 @pytest.mark.parametrize("duplex", [False, True])
 async def test_missing_key_fails_before_anything_is_opened(duplex: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)

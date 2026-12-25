@@ -144,7 +144,8 @@ class BrainThread(Protocol):
     def run(self, task: BrainTask, ctx: BrainContext) -> AsyncIterator[BrainEvent]: ...
         # zero or more Progress, then exactly one Answer. Cancelling the consuming task cancels the run;
         # the adapter must have rolled its memory back by the time the generator has closed
-    async def steer(self, task: BrainTask) -> bool: ...     # False: not taken; the bridge restarts instead
+    async def steer(self, task: BrainTask) -> bool: ...     # True once a model request carries the new words. False: not taken;
+                                                              # the bridge restarts instead
     async def aclose(self) -> None: ...
 
 

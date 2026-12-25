@@ -14,7 +14,7 @@ own model, tools, prompt and memory. easyv2v never adds a text model of its own.
 | `async def agent(request: str) -> str` | the function | not covered, unless it calls tools through `ctx.tools` | with `ctx.ask` | your own |
 | `tool_loop(chat, tools=[...])` | the result | the agent sees the refusal | yes | the last 12 requests |
 
-A graph that has no checkpointer remembers nothing itself, so recent turns are sent again with every request. `easyv2v doctor --app
+A graph that has no checkpointer remembers nothing itself, so recent turns are sent again with every request. `easyv2v doctor
 my_app:app` prints what was detected for your agent.
 
 ## A function
@@ -100,7 +100,7 @@ RULES = {"issue_refund": ToolRule(effect="irreversible", gate=refund_gate, statu
 - A tool without a rule counts as a **write**. It runs, but waits until the caller has been quiet for 0.7 s, so that a last-second
   correction still counts. Name your lookups in `read_only=` to spare them that wait.
 - The same write with the same arguments runs once in a task. A repeat gets the recorded result. `ToolCall.idempotency_key` is
-  there for your own backend.
+  there for your own backend. It is unique to one call: a new call of the same conversation gets other keys.
 - `status_label` is what the voice may say while the tool runs. Write what is true: "arranging the refund", not "refunded".
 - When the framework itself pauses for approval (`needs_approval`, `requires_approval`, `interrupt()`), the caller is asked. A `gate`
   on that tool answers in place of the caller. `VoiceApp(approvals=fn)` does so for all of them.

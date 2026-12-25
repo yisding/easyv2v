@@ -290,3 +290,40 @@ def test_doubtful_text_without_times_is_held_to_what_the_voice_can_say() -> None
     heard = book.heard(1)
     assert (heard.text, heard.unheard, heard.confidence) == ("one two ", "three four ", Confidence.LOW)
     assert book._overfull(1, "five ") and not ledger(DUPLEX)._overfull(1, "")
+
+
+def test_where_the_words_end_is_worked_out_only_when_something_new_arrived(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On rows without transcript times. It was worked out anew in every tick of a long answer."""
+    book = ledger(BIDI)
+    found: list[int] = []
+    find = PlaybackLedger._find_ends
+
+    def counted(self: PlaybackLedger, seg: Any) -> list[int]:
+        found.append(len(seg.pieces))
+        return find(self, seg)
+    monkeypatch.setattr(PlaybackLedger, "_find_ends", counted)
+    for word in range(100):                                                    # 240 ms of voice and 60 ms of pause a word
+        book.received(1, 240, True)
+        book.received(1, 60, False)
+        book.transcript(1, piece(f" w{word}"), 0)
+    book._end(1)
+    book.written(1, 30_000, 30_000, Fate.PLAYED)
+    said = []
+    for cursor in range(0, 30_020, 20):
+        book.advance(head(cursor, cursor / 1000))
+        said.append(book.heard(1).text)
+    assert len(found) == 1 and said[-1].endswith("w99") and said[len(said) // 2].endswith(("w48", "w49"))
+    assert all(later.startswith(earlier) for earlier, later in zip(said, said[1:], strict=False))
+    book.transcript(1, piece(" more"), 0)
+    assert book.heard(1).text != said[-1]                                      # a late word is placed again
+
+
+def test_the_time_of_a_sample_is_found_in_the_right_stretch() -> None:
+    """Playback that stalled twice: each stretch has a start and an end of its own."""
+    book = ledger()
+    epoch = book._epochs[0]
+    epoch.steady[:] = [(0, 1.0, 100, 1.1), (100, 2.0, 300, 2.2), (350, 3.0, 400, 3.05)]
+    assert [round(book._began(epoch, cursor, 9.0), 3) for cursor in (0, 50, 99, 100, 299, 300, 399, 400)] == [
+        1.0, 1.05, 1.099, 2.0, 2.199, 3.0, 3.049, 9.0]
+    assert [round(book._played_time(epoch, cursor, 9.0), 3) for cursor in (0, 100, 101, 300, 320, 400, 500)] == [
+        1.0, 1.1, 2.001, 2.2, 3.05, 3.05, 3.05]

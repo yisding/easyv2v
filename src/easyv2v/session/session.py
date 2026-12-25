@@ -6,9 +6,11 @@ import asyncio
 import hashlib
 import inspect
 import os
+import re
 import secrets
+import string
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
@@ -38,18 +40,20 @@ from easyv2v.events import (
     SessionStarted,
     StageChanged,
     TaskChanged,
+    ToolRequested,
 )
 from easyv2v.journal.metrics import report_from
 from easyv2v.journal.writer import Journal
 from easyv2v.models.table import resolve
 from easyv2v.oversight import Monitor, Oversight
 from easyv2v.playback.player import Player
-from easyv2v.profiles import BALANCED, FAST, STRICT, BridgePolicy, IdlePolicy, Limits, Profile
+from easyv2v.profiles import BridgePolicy, IdlePolicy, Limits, Profile
 from easyv2v.prompts.text import tool_decls
 from easyv2v.prompts.voice import PROMPT_VERSION
 from easyv2v.session.core import Core, Shell
 from easyv2v.session.lifecycle import Lifecycle
 from easyv2v.session.link import LinkSupervisor
+from easyv2v.session.options import PROFILES, check_options, tool_names
 from easyv2v.session.ports import AppCommand, Parts
 from easyv2v.session.uplink import Uplink
 from easyv2v.steering import planner
@@ -58,10 +62,10 @@ from easyv2v.steering.delivery import Delivery
 from easyv2v.steering.directives import Directive, Say, StageNote
 from easyv2v.steering.floor import FloorTracker
 from easyv2v.steering.receipts import ReceiptBook, Route
-from easyv2v.steering.stages import StageMachine, check_guidance
+from easyv2v.steering.stages import Stage, StageMachine, check_guidance
 from easyv2v.steering.store import DirectiveStore
 from easyv2v.steering.verify import Verifier
-from easyv2v.tools import ToolRule, tool_spec
+from easyv2v.tools import ToolRule, ToolSpec, tool_spec
 from easyv2v.types import TaskStatus
 from easyv2v.view import Facts
 
@@ -74,15 +78,13 @@ if TYPE_CHECKING:
     from easyv2v.oversight import DirectorLike
     from easyv2v.profiles import Patience
     from easyv2v.steering.receipts import ReceiptRecord
-    from easyv2v.steering.stages import Stage
-    from easyv2v.tools import GateFn, ToolSpec
+    from easyv2v.tools import GateFn
     from easyv2v.transports.protocol import Transport
     from easyv2v.types import TaskRecord
     from easyv2v.view import ConversationView
 
 E_ = TypeVar("E_")
 
-_PROFILES: Mapping[str, Profile] = {"fast": FAST, "balanced": BALANCED, "strict": STRICT}
 _HANGUP_S = 2.0                                    # the transport's hang-up action may take this long
 _HANDLER_QUEUE = 256
 _DELTAS = (AssistantText, CallerPartial)           # a later event repeats what these said: the first to go from a full queue
@@ -144,7 +146,12 @@ class Session:
         if not isinstance(instructions, str):
             raise error("E101", message=f"the first argument is the voice persona, not {type(instructions).__name__}",
                         fix="the first argument is the voice persona; pass your agent as `agent=`")
-        _check_kinds(tool_rules, monitors, bridge, behaviour)
+        check_options({
+            "briefing": briefing, "tools": tools, "tool_rules": tool_rules, "read_only": read_only, "agent_can": agent_can,
+            "delegate_when": delegate_when, "dont_delegate_when": dont_delegate_when, "approvals": approvals, "triage": triage,
+            "stages": stages, "directors": directors, "monitors": monitors, "greeting": greeting, "speaker": speaker,
+            "voice": voice, "language": language, "profile": profile, "bridge": bridge, "behaviour": behaviour, "idle": idle,
+            "limits": limits, "provider_options": provider_options, "journal": journal})
         self._profile = chosen = _profile(profile)
         resolved = resolve(model, profile=chosen, patience=patience, overrides=behaviour, transport=info)
         row = resolved.row
@@ -152,7 +159,7 @@ class Session:
         self._brain: Brain | None = adapt_agent(agent) if agent is not None else None
         self._specs = {spec.name: spec for spec in map(tool_spec, tools)}
         known = {spec.name: spec for spec in getattr(self._brain, "tool_specs", ())} | self._specs     # with the agent's own
-        self._rules = _rules(known, tool_rules or {}, read_only)
+        self._rules = _rules(known, tool_rules or {}, tool_names(read_only))
         _check_tools(known, self._rules, self._brain, stages, row, chosen)
         check_guidance(stages, row)
         _check_greeting(greeting, stages, row, chosen, planner.PlanContext(
@@ -165,10 +172,13 @@ class Session:
         self._journal = Journal(_journal_path(journal, self.id), session_id=self.id,
                                 wire=os.environ.get("EASYV2V_WIRE") == "1")
         self._journal_open = False
-        self._notes = _notes(self._brain, self._rules, agent_can, monitors, chosen, spoken, asks=approvals is None)
+        self._unchecked = _unchecked(self._brain, known, self._rules, stages)
+        self._notes = _notes(self._brain, self._rules, agent_can, monitors, chosen, spoken, asks=approvals is None,
+                             unchecked=self._unchecked)
         self._streams: list[_Stream] = []
         self._workers: set[asyncio.Task[None]] = set()
         self._closed = asyncio.Event()
+        self._final: asyncio.Task[SessionReport] | None = None
         self._hooks: list[Callable[[Session], object]] = []          # VoiceApp.on_session appends its handlers before start()
         loader = None if isinstance(briefing, str) else briefing
         if idle == "auto":
@@ -289,11 +299,17 @@ class Session:
         # idempotent; joins a running stop; safe inside handlers
         self._open_journal()                                         # a session that never started ends like any other
         await self._lifecycle.stop(force=force)
-        return self.report()
+        return await self._final_report()
 
     async def wait_closed(self) -> SessionReport:
         await self._closed.wait()
-        return self.report()
+        return await self._final_report()
+
+    async def _final_report(self) -> SessionReport:
+        """Built once, and in a thread: after a long call it takes long enough to be heard in the other calls of this loop."""
+        if self._final is None:
+            self._final = asyncio.create_task(asyncio.to_thread(report_from, tuple(self._journal.records())))
+        return await asyncio.shield(self._final)
 
     def _open_journal(self) -> None:
         """The session's clock starts, and line 1 says what is running (5.15)."""
@@ -330,7 +346,8 @@ class Session:
 
     def _brief(self, loader: Callable[[], Awaitable[str]]) -> Callable[[], Coroutine[Any, Any, object]]:
         async def load() -> None:
-            text = str(await loader())
+            loaded: object = loader()
+            text = str(await loaded if inspect.isawaitable(loaded) else loaded)
             if self._link.up:                                        # too late for the prompt: a fact, where that is possible
                 self.steer.note(text, key="briefing")
             self._core.shell.briefing = text
@@ -374,6 +391,18 @@ class Session:
     def _publish(self, event: Event) -> None:
         for stream in self._streams:
             stream.put(event)
+        if self._unchecked and isinstance(event, ToolRequested):
+            self._look_for_misspelling(event.call.name)
+
+    def _look_for_misspelling(self, name: str) -> None:
+        """The first proof of what a tool is called, where the agent does not list its tools."""
+        if name in self._unchecked:
+            self._unchecked.discard(name)
+        elif near := words.did_you_mean(name, self._unchecked):
+            self._unchecked.discard(near)
+            self._core.emit(Problem(code="unknown_tool", fatal=False, message=(
+                f"the agent called {name!r}, which no rule and no stage names. {near!r} is named and was never called: if it "
+                "is a misspelling, what you wrote for it does not protect this tool")))
 
     def subscribe(self, event: type[E_], handler: Callable[[E_], object]) -> Subscription:
         return self._listen({cast("type[Event]", event): cast("Callable[[Any], object]", handler)})
@@ -544,25 +573,11 @@ class _Tasks:
 def _profile(value: Profile | str) -> Profile:
     if isinstance(value, Profile):
         return value
-    if isinstance(value, str) and value in _PROFILES:
-        return _PROFILES[value]
-    near = words.did_you_mean(str(value), _PROFILES)
+    if isinstance(value, str) and value in PROFILES:
+        return PROFILES[value]
+    near = words.did_you_mean(str(value), PROFILES)
     raise error("E101", message=f"profile={value!r} is not a profile",
                 fix=f"use {near!r}" if near else "use \"fast\", \"balanced\", \"strict\" or a Profile")
-
-
-def _check_kinds(tool_rules: object, monitors: object, bridge: object, behaviour: object) -> None:
-    """Values of a kind that would only fail deep inside, with a traceback (8.11)."""
-    rules = tool_rules if isinstance(tool_rules, Mapping) else {}
-    for name, takes, good in (
-            ("tool_rules", "a mapping of tool name to ToolRule", (tool_rules is None or isinstance(tool_rules, Mapping))
-             and all(isinstance(rule, ToolRule) for rule in rules.values())),
-            ("monitors", "a list of Monitor objects: monitors=[Monitor(check)]", isinstance(monitors, Sequence)
-             and all(isinstance(monitor, Monitor) for monitor in monitors)),
-            ("bridge", "a BridgePolicy", isinstance(bridge, BridgePolicy)),
-            ("behaviour", "a mapping of table key to value", behaviour is None or isinstance(behaviour, Mapping))):
-        if not good:
-            raise error("E101", option=name, message=f"{name}= takes {takes}", fix=f"pass {takes}")
 
 
 def _check_clips(greeting: str | Clip | Say | None, waiting: Clip | None, out: AudioFormat, has_speaker: bool) -> None:
@@ -588,13 +603,49 @@ def _rules(specs: Mapping[str, ToolSpec], given: Mapping[str, ToolRule], read_on
     return rules
 
 
+def _named(stages: Sequence[Stage]) -> dict[str, None]:
+    """The tools that stages name, in order."""
+    return dict.fromkeys(name for stage in stages if isinstance(stage.tools, Sequence) for name in stage.tool_names() or ())
+
+
+def _unchecked(brain: Brain | None, specs: Mapping[str, ToolSpec], rules: Mapping[str, ToolRule],
+               stages: Sequence[Stage]) -> set[str]:
+    """Names that may be misspelled: they are in a policy, and the agent does not say which tools it has."""
+    return set() if brain is None or brain.info.tool_list is not None else {*rules, *_named(stages)} - set(specs)
+
+
+def _check_questions(specs: Mapping[str, ToolSpec], rules: Mapping[str, ToolRule]) -> None:
+    """A confirm= template may use the parameters of its tool. Only a tool whose parameters are known can be checked."""
+    for name, rule in rules.items():
+        if name not in specs or not isinstance(rule.confirm, str) or specs[name].parameters.get("additionalProperties"):
+            continue
+        takes = specs[name].parameters.get("properties", {})
+        try:
+            fields = [re.split(r"[.\[]", part[1])[0] for part in string.Formatter().parse(rule.confirm) if part[1] is not None]
+        except ValueError as failure:
+            raise error("E107", name=name, message=f"confirm= of {name} is no template: {failure}",
+                        fix="write {day} for the argument day, and {{ for a brace") from failure
+        for field in fields:
+            if field not in takes:
+                near = words.did_you_mean(field, takes)
+                raise error("E107", name=name, message=f"confirm= of {name} uses {{{field}}}, and the tool takes "
+                                                       f"{', '.join(takes) or 'no arguments'}",
+                            fix=f"did you mean {{{near}}}?" if near else "use the names of the tool's parameters")
+
+
+def _asks(rule: ToolRule, profile: Profile) -> bool:
+    """Does this rule need the caller's yes?"""
+    return rule.confirm is not None or (rule.gate is None and (
+        rule.effect == "irreversible" or (rule.effect == "write" and profile.confirm_writes == "all")))
+
+
 def _check_tools(specs: Mapping[str, ToolSpec], rules: Mapping[str, ToolRule], brain: Brain | None, stages: Sequence[Stage],
                  row: ModelRow, profile: Profile) -> None:
     """Every policy must be enforceable, and must name something that exists (5.7)."""
     if specs and brain is None and not row.capabilities.voice_tools:
         raise error("E106")
-    named = dict.fromkeys(name for stage in stages if isinstance(getattr(stage, "tools", None), Sequence)
-                          for name in stage.tool_names() or ())
+    named = _named(stages)
+    _check_questions(specs, rules)
     if brain is None:
         known: set[str] | None = set(specs)
     else:
@@ -605,11 +656,14 @@ def _check_tools(specs: Mapping[str, ToolSpec], rules: Mapping[str, ToolRule], b
                                         f"{', '.join([*rules, *named])} would protect nothing")
         if info.tools is ToolControl.ABORT:
             for name, rule in rules.items():
-                asks = rule.confirm is not None or (rule.gate is None and (
-                    rule.effect == "irreversible" or (rule.effect == "write" and profile.confirm_writes == "all")))
-                if asks:
+                if _asks(rule, profile):
                     raise error("E108", message=f"{name} needs the caller's yes, and a tool of {info.name} cannot wait for it: "
                                                 "a refused call ends the whole run")
+        for name in info.ungated:
+            own = rules.get(name)
+            if name in named or (own is not None and (own.gate is not None or _asks(own, profile))):
+                raise error("E108", message=f"{name} runs at its provider or inside {info.name}, where no check can stop it, so "
+                                            f"{'the stage' if name in named else 'the rule'} that names it would protect nothing")
     if known is None:
         return
     for name in [*rules, *named]:
@@ -637,7 +691,7 @@ def _abilities(given: Sequence[str], brain: Brain | None) -> tuple[str, ...]:
 
 
 def _notes(brain: Brain | None, rules: Mapping[str, ToolRule], agent_can: Sequence[str], monitors: Sequence[Monitor],
-           profile: Profile, language: str, *, asks: bool) -> tuple[str, ...]:
+           profile: Profile, language: str, *, asks: bool, unchecked: Collection[str] = ()) -> tuple[str, ...]:
     """What the app should know at startup; in SessionStarted and in the journal's header. `asks`: the caller approves."""
     notes = []
     if not words.has_table(language):
@@ -648,6 +702,8 @@ def _notes(brain: Brain | None, rules: Mapping[str, ToolRule], agent_can: Sequen
             notes.append(f"W107: {error('W107').message}")
         if undeclared := [name for name, _ in info.tool_list or () if name not in rules]:
             notes.append(f"treated as writes, because no rule declares them: {', '.join(undeclared)}")
+        if unchecked:
+            notes.append(f"the agent does not list its tools, so the spelling of these was not checked: {', '.join(sorted(unchecked))}")
         if info.ungated:
             notes.append(f"these tools do not pass the gate: {', '.join(info.ungated)}")
         if waiting := asks and sorted(info.needs_approval - {name for name, rule in rules.items() if rule.gate is not None}):

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import random
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -324,6 +326,47 @@ async def test_open_websocket_classifies_failures() -> None:
             with pytest.raises(SocketClosed):
                 await socket.send({"hello": 2})
             await socket.close()
+
+
+async def test_a_redirect_is_not_followed_with_the_key() -> None:
+    """websockets removes only the headers it knows when it changes the host, and x-goog-api-key is not one of them."""
+    reached: list[Request] = []
+
+    async def other(connection: ServerConnection) -> None:
+        assert connection.request is not None
+        reached.append(connection.request)
+
+    async with _server(other) as elsewhere:
+        def move(connection: ServerConnection, request: Request) -> Response:
+            response = connection.respond(HTTPStatus.FOUND, "")
+            response.headers["Location"] = elsewhere.replace("127.0.0.1", "localhost")
+            return response
+
+        async with _server(other, process_request=move) as url:
+            with pytest.raises(SocketClosed) as raised:
+                await open_websocket(url, {"x-goog-api-key": "s3cret"})
+    assert raised.value.code == 302 and reached == []
+
+
+async def test_a_header_that_cannot_be_sent_is_named_and_not_shown() -> None:
+    async def nobody(connection: ServerConnection) -> None:
+        await connection.wait_closed()
+
+    key = f"sk-{'s3' + 'cret'}\u201d"                       # a traceback shows this line, too
+    async with _server(nobody) as url:
+        with pytest.raises(SocketClosed) as raised:
+            await open_websocket(url, {"Authorization": f"Bearer {key}"})
+    assert raised.value.code is None and "s3cret" not in "".join(traceback.format_exception(raised.value))
+
+
+async def test_debug_logs_hold_no_key(caplog: pytest.LogCaptureFixture) -> None:
+    async def nobody(connection: ServerConnection) -> None:
+        await connection.wait_closed()
+
+    caplog.set_level("DEBUG")
+    async with _server(nobody, logger=logging.getLogger("elsewhere")) as url:
+        await (await open_websocket(url, {"x-goog-api-key": "s3cret"})).close()
+    assert not [record for record in caplog.records if record.name != "elsewhere" and "s3cret" in record.getMessage()]
 
 
 async def test_socket_accepts_text_and_binary_json() -> None:

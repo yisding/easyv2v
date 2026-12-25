@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -67,6 +68,7 @@ class _Segment:
     caller_spoke: bool = False
     ended: bool = False
     turn: Turn | None = None                               # kept once nothing about it can change
+    ends: list[int] | None = None                          # what _ends() found, until a piece, a sound or its end comes
 
     @property
     def extent(self) -> int:
@@ -109,6 +111,7 @@ class PlaybackLedger:
             if seg.voiced and seg.voiced[-1][1] == start:
                 start = seg.voiced.pop()[0]
             seg.voiced.append((start, seg.received))
+            seg.ends = None
 
     def written(self, segment: int, samples: int, cursor: int, fate: Fate) -> None:
         # PLAYED or DUCKED
@@ -152,13 +155,14 @@ class PlaybackLedger:
             clip = _Clip(self._epoch, cursor - samples, total, seen_at=self._now)
             self._clips.append((clip_id, clip))
         clip.written += samples
+        clip.total = total                                 # an upper bound until the last part of the clip was converted
         epoch.written = max(epoch.written, cursor)
 
     def transcript(self, segment: int, piece: Transcript, rx_ms: int) -> None:
         """`rx_ms`: all model audio received before the segment's onset, silence included. A caller's piece marks that
         the caller spoke during `segment`."""
         seg = self._segment(segment)
-        seg.turn = None
+        seg.turn = seg.ends = None
         if piece.who == "caller":
             seg.caller_spoke = True
             return
@@ -298,7 +302,7 @@ class PlaybackLedger:
     def _end(self, segment: int) -> None:
         """No more speech will come in this segment."""
         if segment in self._segments:
-            self._segments[segment].ended = True
+            self._segments[segment].ended, self._segments[segment].ends = True, None
 
     def _begin_clip(self, clip_id: str, text: str, total: int) -> None:
         """From now on `clip_id` means this playing of it: an earlier one proves nothing about it."""
@@ -413,6 +417,11 @@ class PlaybackLedger:
 
     def _ends(self, seg: _Segment) -> list[int]:
         """The position at which each piece has been said. In doubt, the later one: heard text is rounded down."""
+        if seg.ends is None:
+            seg.ends = self._find_ends(seg)
+        return seg.ends
+
+    def _find_ends(self, seg: _Segment) -> list[int]:
         last = seg.pieces[-1]
         if seg.base_ms is not None and all(piece.end_ms is not None for piece in seg.pieces):
             return [self._samples((piece.end_ms or 0) - seg.base_ms) for piece in seg.pieces]
@@ -423,7 +432,13 @@ class PlaybackLedger:
             said = math.ceil(voice * share)
             if not seg.ended:                              # the text may be ahead of the audio
                 said = max(said, self._least(piece.chars, piece.words))
-            ends.append(self._voiced_position(seg, said))
+            ends.append(said)
+        run, before = 0, 0                                 # each piece ends after the one before it: one walk over the voice
+        for index, said in enumerate(ends):
+            while run < len(seg.voiced) and said - before > seg.voiced[run][1] - seg.voiced[run][0]:
+                before += seg.voiced[run][1] - seg.voiced[run][0]
+                run += 1
+            ends[index] = (seg.voiced[run][0] if run < len(seg.voiced) else seg.extent) + said - before
         return ends
 
     def _pieces_heard(self, seg: _Segment, reached: int) -> int:
@@ -488,16 +503,18 @@ class PlaybackLedger:
 
     def _began(self, epoch: _Epoch, cursor: int, default: float) -> float:
         """When the sample at `cursor` started to play."""
-        for start, began, end, _ in epoch.steady:
-            if cursor < end:
-                return began + max(0, cursor - start) / self._rate
-        return default
+        index = bisect.bisect_right(epoch.steady, cursor, key=lambda stretch: stretch[2])
+        if index == len(epoch.steady):
+            return default
+        start, began, _, _ = epoch.steady[index]
+        return began + max(0, cursor - start) / self._rate
 
     def _played_time(self, epoch: _Epoch, cursor: int, default: float) -> float:
         """When the sample before `cursor` had been played."""
-        for start, began, end, ended in epoch.steady:
-            if start <= cursor <= end:
-                return max(began, ended - (end - cursor) / self._rate)
+        index = bisect.bisect_left(epoch.steady, cursor, key=lambda stretch: stretch[2])
+        if index < len(epoch.steady) and epoch.steady[index][0] <= cursor:
+            _, began, end, ended = epoch.steady[index]
+            return max(began, ended - (end - cursor) / self._rate)
         return epoch.steady[-1][3] if epoch.steady else default
 
     def _time_of(self, seg: _Segment, position: int) -> float:

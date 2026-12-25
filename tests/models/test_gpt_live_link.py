@@ -114,6 +114,16 @@ def test_missing_key_is_e201_in_check(monkeypatch: pytest.MonkeyPatch) -> None:
     GPTLive(api_key="given").check(make_setup())
 
 
+@pytest.mark.parametrize("key", ["sk-s3cret\u201d", "sk-s3cret\nOTHER=1", "sk-s3cret OTHER", "sk-s3cret\x7f"])
+async def test_a_key_that_no_header_can_carry_is_refused_and_not_shown(key: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    connector = MemoryConnector(GPTLiveServer().serve)
+    for model in (GPTLive(connector=connector), GPTLive(api_key=key, connector=connector)):
+        with pytest.raises(EasyV2VError) as caught:
+            await model.connect(make_setup(), tap=no_tap, conn=1)
+        assert caught.value.code == "EASYV2V_E201" and "s3cret" not in str(caught.value) and connector.calls == []
+
+
 @pytest.mark.parametrize(("fields", "code"), [
     ({"input_format": PCM16}, "E103"), ({"output_format": MULAW8}, "E103"), ({"ack_delay_ms": 801}, "E103"),
     ({"eagerness": "eager"}, "E103"), ({"thinking_level": "low"}, "E110"), ({"manual_turns": True}, "E103"),
@@ -220,7 +230,7 @@ async def test_fatal_codes_never_retry() -> None:
 
 
 @pytest.mark.parametrize(("closed", "code"), [
-    (SocketClosed(401, "invalid_api_key"), "E302"), (SocketClosed(403), "E302"), (SocketClosed(404), "E302"),
+    (SocketClosed(401, "invalid_api_key"), "E302"), (SocketClosed(302), "E302"), (SocketClosed(403), "E302"), (SocketClosed(404), "E302"),
     (SocketClosed(429, "insufficient_quota"), "E302"), (SocketClosed(429, "too many sessions"), "E301"),
     (SocketClosed(503), "E301"), (SocketClosed(None, "no DNS"), "E301"), (OSError("refused"), "E301")])
 async def test_failed_upgrade_is_retryable_or_refused(closed: Exception, code: str) -> None:

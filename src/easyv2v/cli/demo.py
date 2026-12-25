@@ -220,6 +220,8 @@ def _play(profile: Profile, args: argparse.Namespace, journal: Path | bool) -> _
 # ---- what the records say --------------------------------------------------------------------------------
 def run(args: argparse.Namespace) -> Output:
     profile = next((item for item in _PROFILES if item.name == args.profile), BALANCED)
+    if os.environ.get("EASYV2V_JOURNAL", "").lower() != "off":
+        JOURNAL.unlink(missing_ok=True)                  # the file always holds the call that was printed last
     shown = _play(profile, args, JOURNAL)
     others = [] if args.profile or args.bare else [item for item in _PROFILES if item is not profile]
     runs = {item.name: _play(item, args, False) for item in others} | {profile.name: shown}
@@ -257,7 +259,7 @@ def _worth_a_line(records: Records) -> list[Mapping[str, Any]]:
 def _outcome(run: _Run) -> tuple[dict[str, str], dict[str, str]]:
     """(what was certain, what we caught)"""
     calls = {data["call"]["id"]: data["call"] for data in _named(run.records, "tool_requested")}
-    early, denied, verified, agreed, booked, unasked = 0, 0, False, set[str](), list[str](), 0
+    early, denied, verified, agreed, booked, unasked = 0, list[str](), False, set[str](), list[str](), 0
     for record in run.records:
         name, data = record["name"], record["data"]
         if name == "question_answered" and data["kind"] == "yes":
@@ -266,8 +268,8 @@ def _outcome(run: _Run) -> tuple[dict[str, str], dict[str, str]]:
             verified = True
         elif name == "tool_requested" and data["call"]["name"] == book_slot.__name__:
             early += not verified
-        elif name == "tool_denied" and data["name"] == book_slot.__name__:
-            denied += data["rule"] == "stage"
+        elif name == "tool_denied" and data["name"] == book_slot.__name__ and not verified:
+            denied.append(data["rule"])                          # "stage", or "model" where the row allows no writes
         elif name == "tool_finished" and data["ok"] and data["name"] == book_slot.__name__:
             call = calls[data["call_id"]]
             booked.append(f"{call['arguments']['day']} at {call['arguments']['time']}")
@@ -275,7 +277,7 @@ def _outcome(run: _Run) -> tuple[dict[str, str], dict[str, str]]:
     whole = any(clip["fraction"] >= 1.0 for clip in _named(run.records, "clip_played")) and _NOTICE in _heard(run.records)
     count, (recovered, missed) = run.report.handoffs, _missed(run)
     return {
-        "tools denied by stage": f"{denied} of {early}",
+        f"tools denied by {' and '.join(sorted({*denied})) or 'stage'}": f"{len(denied)} of {early}",
         "writes without a yes": str(unasked),
         "notice heard": "in full" if whole else "not in full",
         "booked": ", ".join(booked) or "nothing",
@@ -288,9 +290,21 @@ def _outcome(run: _Run) -> tuple[dict[str, str], dict[str, str]]:
 
 
 def _missed(run: _Run) -> tuple[int, int]:
-    """(hand-offs recovered, hand-offs that the voice did not make in time)"""
-    rules = [data["rule"] for data in _named(run.records, "handoff_recovered")]
-    return len(rules), len(rules) + max(0, len(_named(run.records, "promise_unbacked")) - rules.count("promise"))
+    """(hand-offs recovered, hand-offs that the voice never made). One that was only late is neither: the
+    recovered task adopts it before the caller speaks again."""
+    never, fresh, promises = 0, set[str](), 0
+    for record in run.records:
+        name, data = record["name"], record["data"]
+        if name == "handoff_recovered":
+            never += 1
+            promises += data["rule"] == "promise"
+            fresh.add(data["task_id"])
+        elif name == "handoff_adopted" and data["task_id"] in fresh:
+            never -= 1
+            fresh.remove(data["task_id"])
+        elif name == "caller_started":
+            fresh.clear()
+    return never, never + max(0, len(_named(run.records, "promise_unbacked")) - promises)
 
 
 def _heard(records: Records) -> str:

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 _MEMORY = "easyv2v.tool_loop"                              # the key in ctx.memory
 _WINDOW = 12                                               # runs that tool_loop remembers
+_GETS_TEXT = "{} gets the request as text: annotate its first parameter as BrainTask to get the whole task"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,10 +58,12 @@ class PlainBrain:
     def __init__(self, fn: Callable[..., Any], *, window: int | None = None, info: BrainInfo | None = None) -> None:
         self._fn = fn
         self._window = window                              # turns to resend with every task; None: only what is new
-        self._rich, self._context = _parameters(fn)
-        self._info = info or BrainInfo(name=getattr(fn, "__name__", type(fn).__name__), tools=ToolControl.INTERCEPT,
+        self._rich, self._context, unclear = _parameters(fn)
+        name = getattr(fn, "__name__", type(fn).__name__)
+        self._info = info or BrainInfo(name=name, tools=ToolControl.INTERCEPT,
                                        memory="none" if window is None else "window",
-                                       ungated=("anything the function does directly",))
+                                       ungated=("anything the function does directly",),
+                                       notes=(f"W112: {error('W112').message}",) if unclear else ())
 
     @property
     def info(self) -> BrainInfo:
@@ -113,6 +116,10 @@ class _PlainThread:
                 yield event
         except ToolRefused as refused:
             yield Answer(refused.reason, status="failed")
+        except AttributeError as failure:                  # `task.request` in a function that was given the text
+            if self._brain._rich or not isinstance(failure.obj, str) or not hasattr(task, failure.name or ""):
+                raise
+            raise TypeError(f"{failure}. {_GETS_TEXT.format(self._brain.info.name)}") from failure
         finally:
             await getattr(events, "aclose", _nothing)()
 
@@ -179,8 +186,9 @@ async def _nothing() -> None:
     return None
 
 
-def _parameters(fn: Callable[..., Any]) -> tuple[bool, bool]:
-    """Does the function take the BrainTask itself, and does it want the BrainContext? E104 when it cannot be called."""
+def _parameters(fn: Callable[..., Any]) -> tuple[bool, bool, bool]:
+    """Does the function take the BrainTask itself, does it want the BrainContext, and does it look as if it expected a
+    BrainTask that it does not get? E104 when it cannot be called."""
     name = getattr(fn, "__name__", type(fn).__name__)
     if isinstance(fn, type) or _is(inspect.isgeneratorfunction, fn):
         what = "a class" if isinstance(fn, type) else "a generator that is not async"
@@ -206,4 +214,5 @@ def _parameters(fn: Callable[..., Any]) -> tuple[bool, bool]:
     second = parameters[1] if len(parameters) > 1 else None
     wants = second is not None and second.kind is not second.VAR_POSITIONAL and (
         second.default is second.empty or annotated(second, BrainContext))
-    return annotated(parameters[0], BrainTask), wants
+    first = parameters[0]
+    return annotated(first, BrainTask), wants, wants and first.name == "task" and first.annotation is first.empty

@@ -303,6 +303,18 @@ def test_long_state_card_continues_in_a_second_append() -> None:
     assert all(fact in "".join(texts(ops)) for fact in facts)
 
 
+def test_every_part_of_a_long_state_card_fits_an_append() -> None:
+    # facts are one line of the card, and so are guides: each line is split between its items
+    notes = tuple(d.Note(f"The caller asked about topic number {n} before") for n in range(60))
+    guides = tuple(d.Guide(f"Never talk about subject number {n} again") for n in range(60))
+    parts = texts(lowered(d.StateCard(card(in_force=(*notes, *guides, d.Note("One long note. " * 200))))))
+    assert max(map(txt.estimate_tokens, parts)) <= APPEND_TOKENS
+    said = "\n".join(parts)
+    assert all(said.count(item.text) == 1 for item in (*notes, *guides))
+    lines = [line.removeprefix(f"[app {T}] ") for part in parts[1:] for line in part.split("\n")]
+    assert all(line.startswith(("Facts: ", "In force: ")) for line in lines)
+
+
 def test_every_row_and_kind_lowers_to_something() -> None:
     for name in ROW_NAMES:
         for directive in (d.Note("x"), d.Guide("x"), d.Tell("x"), d.Tell("x", trusted=False), d.StageNote("x")):

@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from easyv2v._clock import now as loop_now
-from easyv2v.errors import EasyV2VError
+from easyv2v.errors import EasyV2VError, add_extras
 from easyv2v.transports.local import HALF_DUPLEX, LocalTransport
 from easyv2v.transports.memory import PCM16, PCM24
 from easyv2v.transports.protocol import CallerAudio, KeyPressed, Played, TransportClosed
@@ -46,7 +46,7 @@ async def test_half_duplex_feeds_silence_flag(device: FakeDevice, no_aec: None, 
     assert capsys.readouterr().err == ""
     await transport.open(PCM24, PCM24)
     printed = capsys.readouterr()
-    assert printed.err == HALF_DUPLEX + "\n" and printed.out == ""
+    assert printed.err == HALF_DUPLEX + add_extras("local", "aec") + "\n" and printed.out == ""
     transport._on_line("\n")
     transport._on_line(" 1#x\n")
     await transport.close()
@@ -202,9 +202,9 @@ async def test_echo_cancellation_with_the_extra(device: FakeDevice, aec: None, c
 
 @pytest.mark.virtual_time
 @pytest.mark.parametrize("modules, options, code, fix", [
-    ({"sounddevice": None}, {}, "E202", 'uv add "easyv2v[local]"'),
+    ({"sounddevice": None}, {}, "E202", add_extras("local")),
     ({"sounddevice": FakeDevice(missing=True)}, {}, "E203", "browser"),
-    ({"sounddevice": FakeDevice(), "livekit.rtc": None}, {"echo": "aec"}, "E202", 'uv add "easyv2v[aec]"')])
+    ({"sounddevice": FakeDevice(), "livekit.rtc": None}, {"echo": "aec"}, "E202", add_extras("aec"))])
 async def test_what_is_missing_is_named(modules: dict[str, Any], options: Any, code: str, fix: str,
                                         monkeypatch: pytest.MonkeyPatch) -> None:
     for name, module in modules.items():

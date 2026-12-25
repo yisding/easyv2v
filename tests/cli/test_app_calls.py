@@ -309,6 +309,12 @@ def test_banner_counts_and_lists_only_tools_that_exist() -> None:
     assert '"desk", 1 tool. Tool gate' in app_module._agent_line(found)
     opaque = VoiceApp(PERSONA, model=StubModel(), agent=lambda request: "yes", read_only=["lookup"], agent_can=["look up"])
     assert "lookup (read)" in banner(opaque)                                 # nobody can list these tools: the rule names one
+
+    def lookup(name: str) -> str:
+        """Look up a caller."""
+        return name
+    by_function = VoiceApp(PERSONA, model=StubModel(), agent=lambda request: "yes", read_only=[lookup])   # type: ignore[list-item]
+    assert "lookup (read)" in banner(by_function)
     row = StubModel().row().behaviour
     used = [name for name in row.__dataclass_fields__ if not getattr(row, name).source.startswith("n/a")]
     provisional = sum(getattr(row, name).grade == "provisional" for name in used)

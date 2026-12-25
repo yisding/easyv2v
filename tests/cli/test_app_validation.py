@@ -7,7 +7,7 @@ import importlib.util
 import inspect
 import random
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,8 +20,10 @@ from easyv2v.app import SessionOptions, VoiceApp
 from easyv2v.audio.formats import AudioFormat
 from easyv2v.brains import tool_loop
 from easyv2v.brains.protocol import BrainInfo, BrainThread, ToolControl
-from easyv2v.errors import EasyV2VError, Issue, error
+from easyv2v.cli.main import MODELS
+from easyv2v.errors import EasyV2VError, Issue, add_extras, error
 from easyv2v.models.gpt_live import GPTLive
+from easyv2v.models.table import model_row, resolve_model
 from easyv2v.oversight import Block, Monitor, Speech
 from easyv2v.profiles import FAST
 from easyv2v.session.session import Session
@@ -139,7 +141,7 @@ def test_voiceapp_validation_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     # E202: the microphone needs an extra, and the line that adds it is printed
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
     extra = raised(lambda: asyncio.run(app().serve("local")))
-    assert extra.code == "EASYV2V_E202" and extra.fix == 'uv add "easyv2v[local]"'
+    assert extra.code == "EASYV2V_E202" and extra.fix == add_extras("local")
 
     # W107: nobody told the voice what its backend does
     vague = issue(app(agent=agent), "W107")
@@ -203,14 +205,19 @@ def test_an_unplayable_greeting_clip_is_reported() -> None:
 
 
 def test_a_greeting_that_reads_like_an_instruction() -> None:
-    for text in ("Greet the caller warmly.", "Say hello and ask how you can help", "please introduce yourself"):
+    for text in ("Greet the caller warmly.", "Say hello and ask how you can help", "please introduce yourself",
+                 "Ask the caller how you can help.", "Tell them that we are open."):
         assert text in issue(app(greeting=text), "W109").message
-    for text in ("Hello, this is Bright Dental.", "Tell me, how can I help?", "Good morning! What can I do for you?"):
+    for text in ("Hello, this is Bright Dental.", "Tell me, how can I help?", "Good morning! What can I do for you?",
+                 "Ask me anything about our opening hours.", "Ask us about whitening."):
         assert "W109" not in codes(app(greeting=text))
 
 
 def test_a_bare_string_where_a_list_is_expected() -> None:
     assert raised(lambda: app(read_only="find_slots")).fix == "write read_only=['find_slots']"
+    assert raised(lambda: app(tools=find_slots)).fix == "write tools=[find_slots]"
+    one = raised(lambda: app(stages=Stage("talk")))                # an object: its class is not what belongs into the list
+    assert one.message == "stages= takes a list, not a Stage" and one.fix == "put it into a list: stages=[...]"
 
 
 def test_voiceapp_options_match_session() -> None:
@@ -237,6 +244,9 @@ def test_serve_refuses_before_it_opens_anything(monkeypatch: pytest.MonkeyPatch)
     assert raised(lambda: app().run(wrong)).code == "EASYV2V_E101"
     assert raised(lambda: VoiceApp(PERSONA).run("browser")).code == "EASYV2V_E201"
     assert raised(lambda: app().run("browser", host="0.0.0.0")).code == "EASYV2V_E204"
+    several = raised(lambda: VoiceApp(PERSONA, agent=desk(), tool_rules={"bok_slot": ToolRule()}).run("browser"))
+    told = [str(several), *several.__notes__]                      # one start names them all
+    assert len(told) == 2 and all(any(code in text and "Fix: " in text for text in told) for code in ("E201", "E107"))
 
 
 # ---- what a test of the types would have caught, at run time -------------------------------------------------------
@@ -246,7 +256,9 @@ def test_values_of_the_wrong_kind_are_coded_errors() -> None:
     wrong: dict[str, tuple[Any, str]] = {
         "monitors": ([check], "Monitor(check)"), "tool_rules": ({"book_slot": "read"}, "ToolRule("), "behaviour": (["x"], "mapping"),
         "provider_options": ([1], "mapping"), "bridge": ("patient", "BridgePolicy"), "limits": (5, "Limits"),
-        "facts": ([1], "facts=lambda")}
+        "facts": ([1], "facts=lambda"), "idle": (30, "IdlePolicy(after_s="), "greeting": (5, "Clip"), "briefing": (["a"], "async function"),
+        "speaker": ("alloy", 'voice="..."'), "approvals": (True, "gate="), "triage": (True, "ConversationView"), "journal": (None, "path"),
+        "voice": (5, "name"), "language": (5, '"en"'), "profile": (5, '"balanced"')}
     for name, (value, hint) in wrong.items():
         problem = raised(partial(app, **{name: value}))
         assert problem.code == "EASYV2V_E101" and f"{name}= takes" in problem.message and hint in problem.fix, name
@@ -254,6 +266,25 @@ def test_values_of_the_wrong_kind_are_coded_errors() -> None:
     as_model = raised(lambda: app(model=agent))                                   # the agent where the voice belongs
     assert as_model.code == "EASYV2V_E102" and "agent=" in as_model.fix
     assert codes(app(tool_rules=None, behaviour=None, provider_options=None, facts=None)) == set()    # as Session takes them
+    for idle in ("off", {"after_s": 5}):
+        assert "idle=None" in raised(partial(app, idle=idle)).fix
+    override: Any = {"idle": 30}
+    assert raised(lambda: app().session(FakeTransport(), **override)).code == "EASYV2V_E101"           # also for one call
+    app(idle=None, greeting=None, briefing=None, speaker=None, approvals=None, triage=None, voice=None, language=None).check()
+
+
+def test_behaviour_values_have_the_kind_that_the_table_declares() -> None:
+    wrong = {"update_after_s": "soon", "settle_ms": 400, "allow_writes": "yes", "recover_handoffs": 1, "note_slot": 3.0,
+             "stage_via": "email", "ack_delay_ms": 400.5, "vad_sensitivity": ("LOW",), "barge_confirm_ms": True, "duplex_style": "LOW",
+             "end_silence_ms": {"brisk": 500}, "thinking_level": 2}
+    for key, value in wrong.items():
+        problem = raised(partial(app, behaviour={key: value}))
+        assert problem.code == "EASYV2V_E101" and key in problem.message and repr(value) in problem.message, key
+    assert "'rule' or 'replace' or 'fact' or 'none'" in raised(lambda: app(behaviour={"stage_via": "email"})).fix
+    for name in MODELS:                                           # what is shipped is a value that can be passed
+        shipped = model_row(*resolve_model(name)).behaviour
+        app(behaviour={item.name: getattr(shipped, item.name).value for item in fields(shipped)})
+    app(behaviour={"update_after_s": 8, "eagerness": "high", "end_silence_ms": 500, "vad_sensitivity": ["LOW", "LOW"]})
 
 
 def test_an_echo_that_does_not_exist_is_refused_before_the_banner(capsys: pytest.CaptureFixture[str]) -> None:

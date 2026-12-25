@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 class FakeProbeContext:
     """Implements ProbeContext. `make_session(**options)` builds each session; `spoken` answers spoken_within() in order."""
     def __init__(self, *, make_session: Callable[..., Session] | None = None, spoken: Sequence[bool] = (),
-                 dry_run: bool = True, fmt: AudioFormat = PCM24) -> None:
-        self.dry_run = dry_run
+                 dry_run: bool = True, limit: int | None = None, fmt: AudioFormat = PCM24) -> None:
+        self.dry_run, self.limit = dry_run, limit
         self.fmt = fmt
         self.spoken = list(spoken)
         self.sessions: list[tuple[dict[str, Any], Session]] = []       # (options, session), in order

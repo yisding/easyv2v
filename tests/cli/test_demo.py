@@ -68,7 +68,9 @@ def demo(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
             printed = _stdout(["demo", *argv])
             data = json.loads(_stdout(["demo", *argv, "--json"]))
         assert data["status"] == "ok" and data["command"] == "demo" and data["schema_version"] == 1
-        records = list(read_journal(folder / ".easyv2v/sessions/demo.jsonl"))
+        saved = list((folder / ".easyv2v/sessions").iterdir())
+        assert [file.name for file in saved] == ["demo.jsonl"]        # of two calls: the file holds the one shown last
+        records = list(read_journal(saved[0]))
         seen[argv] = Shown(printed, " ".join(render_timeline(records, width=400).split()), data["data"], records,
                            report_from(records), read)
         return seen[argv]
@@ -166,8 +168,11 @@ def test_demo_enforces_the_same_on_every_row(demo: Any, model: str) -> None:
     shown = demo("--like", model, "--profile", "balanced")
     assert shown.named("header")[0]["model"] == model and shown.keys_read == []
     certain, rules = shown.data["certain"], [data["rule"] for data in shown.named("tool_denied") if data["name"] == "book_slot"]
-    assert rules and certain["tools denied by stage"] == f"{rules.count('stage')} of 1"
+    assert certain[f"tools denied by {rules[0]}"] == "1 of 1" and rules[0] == ("model" if "duplex" in model else "stage")
     assert (certain["writes without a yes"], certain["notice heard"]) == ("0", "in full")
+    late = {"gemini/gemini-live-1": 1, "scripted/turn-based": 2}.get(model, 0)       # came after our own rule had started the task
+    recovered = len(shown.named("handoff_recovered")) - late
+    assert shown.data["caught"]["hand-offs missed"].endswith(f", {recovered} recovered")
 
 
 def test_demo_without_a_journal_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

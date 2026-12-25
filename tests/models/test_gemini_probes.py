@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from easyv2v.errors import error
+from easyv2v.errors import EasyV2VError, error
 from easyv2v.models.capabilities import Behaviour
 from easyv2v.models.gemini_bidi import GeminiLive
 from easyv2v.models.gemini_li import GeminiDuplex
@@ -57,7 +57,7 @@ PLAYS: Mapping[str, Sequence[Rule]] = {                   # what the server does
               says("Hello.", "clinic"), says("We are open, pineapple.", kind="tell")],
     "gem-3": [says(WORDY, "in detail")], "gem-6": [says(WORDY, "in detail")], "gem-8": [says("Go on, please.")],
     "gem-9": [says("Welcome to Bright Dental.", kind="start")], "gem-11": [CALLS_BOTH]}
-SHOWS = {"gem-1": ("thinking_level", "low 1/1"), "gem-2": ("stage_via", "stage 1/1 (95%: 21% to 100%); tool set 1/1"),
+SHOWS = {"gem-1": ("thinking_level", "low 1/1"), "gem-2": ("stage_via", "stage 1/1; tool set 1/1"),
          "gem-3": ("rule_cuts_speech", "0/1"), "gem-4": ("unbound_answer_slot", "accepted 1/1"),
          "gem-5": ("inline_answer_s", "total silence median"), "gem-6": ("on_untranscribed", "0/1"),
          "gem-7": ("allow_writes", "called 3/3"), "gem-8": ("end_silence_ms", "500 ms: cut in 1/1"),
@@ -141,6 +141,30 @@ async def test_study_order_is_random_and_repeatable() -> None:
     assert first == await run() and first not in (sorted(first), sorted(first, reverse=True))
 
 
+@pytest.mark.parametrize("code", ["E201", "E302"])
+async def test_a_refusal_ends_a_study(code: str) -> None:
+    """No other session would do better with this key, account or model."""
+    tried = 0
+
+    async def one() -> gemini.Sample:
+        nonlocal tried
+        tried += 1
+        raise error(code)
+    with pytest.raises(EasyV2VError):
+        await gemini.study(FakeProbeContext(dry_run=False), {"a": (20, one)})
+    assert tried == 1
+
+
+async def test_a_limit_leaves_equal_arms_and_decides_only_with_enough_sessions() -> None:
+    async def one() -> gemini.Sample:
+        return {"x": True}
+
+    for limit, each, verdict in ((30, 10, "keep"), (27, 9, "keep"), (6, 2, "inconclusive")):
+        study = await gemini.study(FakeProbeContext(dry_run=False, limit=limit), {arm: (20, one) for arm in "abc"})
+        assert [len(samples) for samples in study.samples.values()] == [each] * 3 and study.lost == 0
+        assert (study.sessions, study.verdict(False, "")) == (limit, verdict)
+
+
 async def test_probe_4_puts_scheduling_in_either_place() -> None:
     for inside in (True, False):
         client, server = socket_pair()
@@ -161,9 +185,8 @@ async def test_probe_4_puts_scheduling_in_either_place() -> None:
 
 
 def test_probe_statistics() -> None:
-    low, high = gemini.interval(20, 20)
-    assert 0.83 < low < 0.85 and high == pytest.approx(1.0)                              # 20 of 20 still allows about 16% failures
-    assert gemini.interval(0, 0) == (0.0, 1.0)
+    assert str(gemini.Count(20, 20)) == "20/20"                                          # the runner adds the one interval of 8.8
+    assert not gemini.Count(20, 20).beats(gemini.Count(0, 0)) and not gemini.Count(0, 0).beats(gemini.Count(0, 20))
     assert gemini.Count(20, 20).beats(gemini.Count(10, 20)) and not gemini.Count(20, 20).beats(gemini.Count(18, 20))
     study = gemini.Study(False, {"a": [{"x": True, "t": 1.0}, {"x": None, "t": 3.0}], "b": [{"x": False}]}, 0)
     assert study.count("x") == gemini.Count(1, 2) and study.count("x", "a") == gemini.Count(1, 1)

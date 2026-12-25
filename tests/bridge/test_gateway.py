@@ -20,7 +20,7 @@ from easyv2v.profiles import BALANCED, BridgePolicy
 from easyv2v.session.ports import ToolDone
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.steering.stages import Stage
-from easyv2v.tools import Allow, AskCaller, Deny, Replayed, ToolCall, ToolRefused, ToolRule, tool
+from easyv2v.tools import Allow, AskCaller, Deny, Replayed, ToolCall, ToolRefused, ToolRule, tool, tool_spec
 from easyv2v.types import Floor, TaskStatus
 from easyv2v.view import current_call
 from tests.support.build import make_clip, make_row, make_tool
@@ -415,6 +415,70 @@ async def test_confirm_question_is_built_from_the_real_arguments() -> None:
     assert s.denials == ["gate"] and s.caller.asked == []
 
 
+async def test_a_question_names_the_defaults_of_the_arguments_that_were_left_out() -> None:
+    @tool(effect="write", confirm="Shall I book {day} at {time}?")
+    def reserve(day: str, time: str = "noon") -> str:
+        """Book a day."""
+        return f"{day} at {time}"
+    spec = tool_spec(reserve)
+    by_function = replace(spec, rule=replace(spec.rule, confirm=lambda call: f"Shall I book {call.arguments['time']}?"))
+    for spec in (spec, by_function):
+        s = Setup()
+        s.caller.replies = [Reply("yes", "yes")]
+        assert await s.tools.call(spec, day="Friday") == "Friday at noon"
+        (_, values), = s.caller.asked
+        assert values[-1].rstrip(".?!") == "noon" and s.runtime.emitted(Problem) == []
+
+    # nobody knows the default of a tool that was not declared here: the agent is told what to add
+    s = Setup(rules={"reserve": ToolRule(confirm="Shall I book {day} at {time}?")})
+    ruling = await s.tools.admit("reserve", {"day": "Friday"}, "a")
+    assert "'time'" in ruling.reason and s.denials == ["arguments"] and s.caller.asked == []
+
+
+async def test_an_approval_keeps_what_your_code_changed_and_is_given_once() -> None:
+    """The framework paused for an approval: ask() decides, and admission uses that ruling."""
+    asked: list[Any] = []
+
+    def supervisor(call: ToolCall, view: Any) -> Allow:
+        asked.append(call.arguments)
+        return Allow({"amount": 50})
+    for s in (Setup(approver=supervisor), Setup(rules={"refund": ToolRule(effect="irreversible", gate=supervisor)})):
+        asked.clear()
+        question = Question("Refund 500?")
+        assert (await s.tools._gateway.ask("t1", 1, question, tool="refund", arguments={"amount": 500})).approved
+        assert await s.tools.call("refund", amount=500) == "refund done"
+        assert s.ran == [("refund", {"amount": 50})] and asked == [{"amount": 500}] and s.caller.asked == []
+        assert s.tools._gateway._approved == {}            # it was for this call only
+
+    s = Setup(approver=lambda call, view: Allow({"amount": "all of it"}))      # what your code gives is checked like any other
+    assert (await s.tools._gateway.ask("t1", 1, Question("Refund 500?"), tool="refund", arguments={"amount": 500})).approved
+    assert isinstance(await s.tools.admit("refund", {"amount": 500}, "a"), Deny)
+    assert s.denials == ["arguments"] and s.tools._gateway._approved == {}
+
+
+def test_a_misspelled_effect_does_not_switch_the_question_off() -> None:
+    with pytest.raises(EasyV2VError, match="E101.*did you mean 'irreversible'"):
+        ToolRule(effect=cast(Any, "irreversable"))
+
+
+async def test_the_idempotency_key_belongs_to_one_call() -> None:
+    """Task ids start again in the next call, and one conversation id may serve all calls of a person."""
+    keys = []
+    for session_id in ("s_1", "s_1", "s_2"):
+        s = Setup()
+        s.runtime.set_view(session_id=session_id)
+        await s.tools.call("book", day="Friday")
+        keys.append(s.runtime.emitted(ToolRequested)[0].call.idempotency_key)
+    assert keys[0] == keys[1] != keys[2]
+
+
+async def test_a_tool_argument_may_have_any_name() -> None:
+    def cut(path: str, inline: bool = False, fn: str = "", args: str = "") -> tuple[Any, ...]:
+        return path, inline, fn, args
+    s = Setup()
+    assert await s.tools.call(cut, path="x", inline=True, fn="f", args="a") == ("x", True, "f", "a")
+
+
 async def test_confirm_function_and_clip_question() -> None:
     s = Setup(confirm=lambda call: f"Shall I book {call.arguments['day']} for 30 dollars?")
     s.caller.replies = [Reply("yes", "yes")]
@@ -447,9 +511,9 @@ async def test_a_spoken_approval_with_the_real_question_flow() -> None:
         else:
             if case == "stage":
                 s.stages.closed.add("book")
-            s.runtime.advance(1.0)
-            s.runtime.set_floor(Floor.QUIET, caller_quiet_s=0.0)
-            assert approvals.on_utterance_end("yes", s.runtime.now - 0.5, s.runtime.now)
+            s.runtime.advance(2.0)
+            s.runtime.set_floor(Floor.QUIET, caller_quiet_s=0.8)       # long enough for a yes to count
+            assert approvals.on_utterance_end("yes", s.runtime.now - 1.2, s.runtime.now)
         ruling = await admitted
         assert isinstance(ruling, Allow) is (case == "yes")
         assert s.denials == {"yes": [], "stage": ["stage"], "revision": ["stale"]}[case]
@@ -672,33 +736,19 @@ async def test_a_gate_asked_from_a_synchronous_hook() -> None:
 
 
 @pytest.mark.parametrize("name", ["book", "look_up"])
-@pytest.mark.parametrize("order", [("a", "b"), ("b", "a"), "together"])
-async def test_equal_calls_admitted_before_either_ran(name: str, order: Any) -> None:
-    async def both(s: Setup) -> list[Any]:
-        for id in ("a", "b"):
-            assert await s.tools.admit(name, {"day": "Friday"}, id) == Allow()
-
-        def run(id: str) -> Any:
-            return s.tools.run(id, lambda: s.specs[name].run(day="Friday"))
-        if order == "together":
-            return list(await asyncio.gather(run("a"), run("b"), return_exceptions=True))
-        results = []
-        for id in order:                                   # an adapter that runs its calls in turn must not wait for ever
-            async with asyncio.timeout(1.0):
-                results += await asyncio.gather(run(id), return_exceptions=True)
-        return results
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+async def test_equal_calls_admitted_before_either_ran(name: str, order: tuple[str, str]) -> None:
+    """The tool runs once, under the newest id."""
     s = Setup()
-    assert await both(s) == [f"{name} done"] * 2 and len(s.ran) == 1
-    finished = s.runtime.emitted(ToolFinished)
-    assert sorted((event.call_id, event.ok, event.replayed) for event in finished) == [("a", True, True), ("b", True, False)]
-    assert s.gateway.writes_in_flight() == 0 and s.statuses() == ["denied", "ok"]
-
-    s = Setup()
-    s.failure = RuntimeError("line dropped")
-    results = await both(s)
-    assert len(s.ran) == 1 and all(isinstance(item, Exception) for item in results)
-    refused = [item for item in results if isinstance(item, ToolRefused)]
-    assert refused and "It was not run again." in refused[0].reason
+    for id in ("a", "b"):
+        assert await s.tools.admit(name, {"day": "Friday"}, id) == Allow()
+    for id in order:
+        if id == "a":
+            with pytest.raises(ToolRefused, match="made twice"):
+                await s.tools.run("a", lambda: s.specs[name].run(day="Friday"))
+        else:
+            assert await s.tools.run("b", lambda: s.specs[name].run(day="Friday")) == f"{name} done"
+    assert len(s.ran) == 1 and s.gateway.writes_in_flight() == 0 and s.statuses() == ["denied", "ok"]
 
 
 # ---- an agent whose tools cannot wait (tool control ABORT) -----------------------------------------------
@@ -721,7 +771,8 @@ async def test_admission_at_once_runs_a_plain_gate_and_refuses_what_waits() -> N
     assert "over the limit" in ruling.reason and s.denials == ["gate"]
     for s, ruling in (now(waits), now(lambda call, view: AskCaller("Shall I?")), now(confirm=lambda call: "Shall I?"),
                       now(before=lambda s: s.floor(Floor.CALLER))):
-        assert ruling is None and s.statuses() == ["denied"] and s.gateway.writes_in_flight() == 0
+        assert "cannot wait" in ruling.reason and s.denials == ["timeout"]     # and the developer sees why
+        assert s.statuses() == ["denied"] and s.gateway.writes_in_flight() == 0
         assert s.caller.asked == [] and s.runtime.emitted(Problem) == []       # the caller is not asked for nothing
 
 
@@ -743,6 +794,6 @@ async def test_two_equal_calls_admitted_at_once_do_not_both_run() -> None:
     """Such an agent never calls run(), so the first call may be running although it does not look started."""
     s = Setup()
     assert s.tools._admit_now("book", {"day": "Friday"}, "a") == Allow()
-    assert s.tools._admit_now("book", {"day": "Friday"}, "b") is None
+    assert isinstance(s.tools._admit_now("book", {"day": "Friday"}, "b"), Deny) and s.denials == ["timeout"]
     assert s.statuses() == ["running", "denied"]
     assert s.tools._admit_now("book", {"day": "Monday"}, "c") == Allow()

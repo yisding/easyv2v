@@ -5,6 +5,7 @@ Everything that touches audio happens in the step that decides it."""
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -25,7 +26,9 @@ from easyv2v.models.protocol import CancelGeneration, TruncateHistory
 from easyv2v.playback.gate import ClaimKind
 from easyv2v.prompts import text as wrap
 from easyv2v.steering.directives import Correct, Directive, HeardNote, Say, Silence, StopOrder
+from easyv2v.steering.planner import APPEND_TOKENS
 from easyv2v.steering.receipts import Evidence, EvidenceKind, ReceiptState
+from easyv2v.text import estimate_tokens
 from easyv2v.types import Confidence, Strength
 
 if TYPE_CHECKING:
@@ -115,6 +118,7 @@ class SpeechControl:
         self._onset = 0                                              # the newest unfenced segment
         # the caller
         self._caller_on = False
+        self._audible_from: float | None = None                      # since when our output has been audible without a break
         self._spoke_since_generation = False
         # untranscribed speech
         self._alarmed = 0                                            # the segment that raised the last alarm
@@ -217,9 +221,22 @@ class SpeechControl:
         if self._clip is not None and self._clip.playing and not self._clip.interruptible:
             self._clip.spoke = True
         elif core.shell.info.echo != "open" and self._barge is None and core.parts.player.audible:
-            self._barge = _Barge(now, core.parts.player.duck("barge_in", now, ttl_s=DUCK_S))
-            core.emit(BargeIn(phase="ducked", heard=""))
-            core.arm("speech:barge", self._patience())
+            self._begin_barge(now)
+
+    def _begin_barge(self, now: float) -> None:
+        self._barge = _Barge(now, self._core.parts.player.duck("barge_in", now, ttl_s=DUCK_S))
+        self._core.emit(BargeIn(phase="ducked", heard=""))
+        self._core.arm("speech:barge", self._patience())
+
+    def _talked_over(self, now: float) -> bool:
+        """Did the voice begin while the caller was talking, and do they go on? Then no onset of theirs will tell. Only words
+        count: steady noise keeps the voice detector on as well, and must not cut every reply. Words that come soon after
+        the voice began may be older than it."""
+        core = self._core
+        if not self._caller_on or core.shell.info.echo == "open" or not core.parts.player.audible or self.clip_shields:
+            return False
+        return self._audible_from is not None and (
+            now - self._audible_from >= core.parts.row.behaviour.transcript_tail_s.value)
 
     def on_caller_text(self, small: bool, now: float) -> None:
         if small:
@@ -233,6 +250,8 @@ class SpeechControl:
         if self._fenced is not None:
             self._fenced.had_text = True
             self._core.disarm("speech:noise")
+        if self._barge is None and self._talked_over(now):
+            self._begin_barge(now)
         if self._barge is not None and (self.playing_clip or self._mode in ("duck_then_flush", "cut_and_truncate")):
             self._commit(now, had_text=True)
 
@@ -315,8 +334,29 @@ class SpeechControl:
         lost = heard.unheard.split()
         if (always and lost) or (len(lost) >= _LOST_WORDS and heard.confidence is not Confidence.LOW):
             self._noted = segment
-            self._core.issue(HeardNote(wrap.not_heard(self._core.tag, heard.text.strip()), key="not_heard", lifetime="once",
-                                       source="runtime"))
+            self._issue_not_heard(heard.text)
+
+    def _issue_not_heard(self, heard: str) -> None:
+        quoted = self._fitting(heard, lambda text: wrap.not_heard(self._core.tag, text), head=False)
+        self._core.issue(HeardNote(quoted, key="not_heard", lifetime="once", source="runtime"))
+
+    def _fitting(self, text: str, wrapped: Callable[[str], str], *, head: bool) -> str:
+        """The wrapper around a quotation. Where the row limits an append (E406) a long one is shortened: it keeps its last
+        words, and with `head` as many of its first ones."""
+        caps, words = self._core.parts.row.capabilities, text.split()
+        limited = caps.append_limit_tokens or caps.append_rule.max_tokens or caps.append_fact.max_tokens
+        whole = wrapped(text.strip())
+        if not limited or estimate_tokens(whole) <= APPEND_TOKENS:
+            return whole
+
+        def quote(kept: int) -> str:
+            first = kept // 2 if head else 0
+            return wrapped(" ".join([*words[:first], "...", *words[len(words) - (kept - first):]]))
+        low, high = 0, len(words) - 1
+        while low < high:                                            # the most words that fit
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if estimate_tokens(quote(middle)) <= APPEND_TOKENS else (low, middle - 1)
+        return quote(low)
 
     def _reading_interrupted(self, cut: Cut) -> None:
         """An interrupted verbatim reading is the one known trigger of speech without a transcript."""
@@ -467,7 +507,10 @@ class SpeechControl:
                           cause=correction.receipt.id))
         if correction.phase == "stopping":
             self._fix(now)
-        self._reopen(now)
+        if self._closed is not None and self._closed.until_resume:
+            self._correction = None                                  # the app closed it, and has not opened it again
+        else:
+            self._reopen(now)
 
     # ---- clips ----
     def say(self, receipt: Receipt, now: float) -> None:
@@ -553,7 +596,7 @@ class SpeechControl:
                              confirmed=False, cause=run.receipt.id))
         core.parts.receipts.close(run.receipt.id, ReceiptState.CANCELLED, why, now)
         if cut.heard.text and core.parts.row.capabilities.append_fact.strength is not Strength.UNSUPPORTED:
-            core.issue(HeardNote(wrap.not_heard(core.tag, cut.heard.text), key="not_heard", lifetime="once", source="runtime"))
+            self._issue_not_heard(cut.heard.text)
         return cut.heard.text
 
     def on_clip_done(self, clip_id: str, now: float) -> None:
@@ -567,7 +610,8 @@ class SpeechControl:
         core.emit(ClipPlayed(clip_id=clip_id, fraction=1.0, confirmed=True, cause=run.receipt.id))
         core.recheck_guards()
         self._end_duck()
-        caps, text = core.parts.row.capabilities, wrap.clip_heard(core.tag, run.clip.text, run.spoke)
+        caps = core.parts.row.capabilities
+        text = self._fitting(run.clip.text, lambda quoted: wrap.clip_heard(core.tag, quoted, run.spoke), head=True)
         if run.clip.trusted and caps.append_rule.strength is not Strength.UNSUPPORTED:
             run.told = core.issue(StopOrder(text, when="now", source="runtime"))
         elif caps.append_fact.strength is not Strength.UNSUPPORTED:
@@ -650,6 +694,10 @@ class SpeechControl:
     # ---- time, receipts and the link ----
     def on_tick(self, now: float) -> None:
         closed, player = self._closed, self._core.parts.player
+        if not player.audible:
+            self._audible_from = None
+        elif self._audible_from is None:
+            self._audible_from = now
         if closed is not None and closed.until_resume and closed.claim.deadline - now <= 1.0:
             newer = player.gate.claim(ClaimKind.CLOSED, closed.owner, now=now, ttl_s=RESUME_S)
             player.release(closed.claim)

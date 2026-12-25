@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from easyv2v import app as surface, events
 from easyv2v.audio.formats import AudioFormat
-from easyv2v.errors import _REGISTRY, EasyV2VError, error, explain
+from easyv2v.errors import _REGISTRY, EasyV2VError, error, explain, installed_from
 from easyv2v.models.capabilities import Capabilities, Channel
 from easyv2v.models.table import model_row, resolve_model
 from easyv2v.profiles import BALANCED, FAST, STRICT, BridgePolicy
@@ -56,7 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
             try:
                 args = _parser().parse_args([word for word in given if word != "--json"])
-            except SystemExit:                                       # --help has printed its text
+            except SystemExit:                                       # --help or --version has printed its text
                 output = Output("")
             else:
                 args.json = as_json
@@ -73,16 +73,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _failed(command, as_json, "unexpected", text, "", 1, text)
     if as_json:
         status = "error" if output.exit_code else "ok"
-        print(json.dumps({"schema_version": 1, "command": command, "status": status, "data": output.data}, default=str))
+        _print(json.dumps({"schema_version": 1, "command": command, "status": status, "data": output.data}, default=str))
     elif output.text:
-        print(output.text)
+        _print(output.text)
     return output.exit_code
+
+
+def _print(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:                                          # `easyv2v docs | head`: the reader has what it wants
+        with contextlib.suppress(OSError, ValueError):               # nothing is left to fail when the interpreter shuts down
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def _failed(command: str, as_json: bool, code: str, message: str, fix: str, exit_code: int, text: str) -> int:
     if as_json:
-        print(json.dumps({"schema_version": 1, "command": command, "status": "error",
-                          "error": {"code": code, "message": message, "fix": fix}}))
+        _print(json.dumps({"schema_version": 1, "command": command, "status": "error",
+                           "error": {"code": code, "message": message, "fix": fix}}))
     else:
         print(text, file=sys.stderr)
     return exit_code
@@ -100,6 +108,7 @@ def _exit_code(code: str) -> int:
 def _parser() -> _Parser:
     parser = _Parser(prog="easyv2v", description="Steerable voice-to-voice agents. Every command works without a key.",
                      epilog="--json prints one JSON object on stdout.", allow_abbrev=False)
+    parser.add_argument("--version", action="version", version=f"easyv2v {surface._version()}")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True, parser_class=_Parser)
 
     def command(name: str, about: str) -> _Parser:
@@ -223,8 +232,12 @@ def _init(args: argparse.Namespace) -> Output:
     folder.mkdir(parents=True, exist_ok=True)
     for file in _TEMPLATE:
         (folder / file).write_text(_data(f"template/{file}.tmpl").replace("PROJECT_NAME", name), encoding="utf-8")
-    text = (f"Wrote {', '.join(_TEMPLATE)} to {folder}/\n\n  cd {folder}\n  python -m pytest        rehearse it; no key needed\n"
-            "  easyv2v doctor app:app  what is missing for a real call\n  python app.py           talk to it")
+    source = installed_from()
+    if isinstance(source, Path) and source.is_dir():                 # a checkout: the project uses the same one
+        with (folder / "pyproject.toml").open("a", encoding="utf-8") as project:
+            project.write(f"\n[tool.uv.sources]\neasyv2v = {{ path = {json.dumps(str(source))}, editable = true }}\n")
+    text = (f"Wrote {', '.join(_TEMPLATE)} to {folder}/\n\n  cd {folder}\n  uv run pytest                  rehearse it; no key needed\n"
+            "  uv run easyv2v doctor app:app  what is missing for a real call\n  uv run python app.py           talk to it")
     return Output(text, {"directory": str(folder), "files": list(_TEMPLATE)})
 
 

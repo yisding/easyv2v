@@ -55,7 +55,7 @@ never limits what tools may do. That is the job of [stages](stages.md) and [tool
 
 A `note` or `guide` without `expect=` can end only as `delivered`: nobody looked. Give `expect=` to have it checked:
 `mentions("three")`, `matches(r"\bthree\b")`, `judged("polite", fn)`, or `never(mentions("refund"))`, which can be broken but never
-proven. `tell` has a check of its own: at least half of the key words of the text must be heard in one utterance. A good paraphrase can
+proven. `tell` has a check of its own: every number and name of the text, and at least half of its other key words, must be heard in one utterance. A good paraphrase can
 miss it, and then the line is offered a second time.
 
 ## When it leaves

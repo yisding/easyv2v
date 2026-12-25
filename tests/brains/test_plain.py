@@ -143,6 +143,24 @@ async def test_a_plain_first_parameter_gets_the_rendered_text() -> None:
     assert seen == [task.render(), task.render(), ctx, False]
 
 
+async def test_a_task_without_its_annotation_is_pointed_out() -> None:
+    async def desk(task, ctx):  # type: ignore[no-untyped-def]
+        return Answer(task.request)
+
+    async def fine(request, ctx):  # type: ignore[no-untyped-def]
+        return request.nonsense
+    brain = detect(desk)
+    note, = brain.info.notes
+    assert note.startswith("W112: ")                       # a code of the registry, so check() shows it too
+    thread = await brain.open("c1")
+    with pytest.raises(TypeError, match="no attribute 'request'. desk gets the request as text: annotate"):
+        await run(thread, make_brain_task(), FakeBrainContext())
+
+    assert detect(fine).info.notes == ()
+    with pytest.raises(AttributeError, match="nonsense"):
+        await run(await detect(fine).open("c1"), make_brain_task(), FakeBrainContext())
+
+
 async def test_an_optional_second_parameter_is_left_alone() -> None:
     seen: list[object] = []
 

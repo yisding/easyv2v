@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import functools
 import traceback
 from collections import deque
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from easyv2v import text as words
 from easyv2v._clock import now as loop_now
@@ -90,7 +91,8 @@ if TYPE_CHECKING:
     from easyv2v.playback.player import Cut
     from easyv2v.profiles import BridgePolicy, IdlePolicy, Limits
     from easyv2v.session.lifecycle import Handle
-    from easyv2v.session.ports import Input, LinkChanged, Parts
+    from easyv2v.session.link import LinkSupervisor
+    from easyv2v.session.ports import Input, Parts
     from easyv2v.steering.api import Steering
     from easyv2v.steering.delivery import Release
     from easyv2v.steering.receipts import Receipt
@@ -105,41 +107,15 @@ _HEARD_QUIET_S = 0.25                              # an utterance is over when n
 _CUT_IN_S = 0.7                                    # the caller talks over a reply this soon after its onset: a cut-in (3.1)
 _DEAD_AIR_S = 3.0                                  # a shorter silence is an ordinary pause
 _REMEMBERED = 8                                    # utterances whose late transcripts are still matched
+_CALLER_NUMBERS = 1_000_000                        # the caller's utterances are numbered from here, apart from our segments
 _ASK_LOOP_S = 2.0                                  # the longest a worker thread waits for the loop (5.5)
 _ANSWERS = (p.AnswerWork, p.AnswerWorkBatch)
 _PASSING = (ProgressNote, StateCard, HeardNote, StageNote, Retraction, StopOrder)     # said once; never kept in force
 _SPOKEN = frozenset({Kind.TELL, Kind.STATUS, Kind.QUESTION, Kind.ANSWER, Kind.GREETING, Kind.SAY, Kind.CORRECT})
+_RETRIED = (Note, Guide, Tell, Say)                # exact types: what an app may send again under the same key
+_ARRIVED = frozenset({ReceiptState.ACKED, ReceiptState.DELIVERED, ReceiptState.OBSERVED, ReceiptState.FAILED,
+                      ReceiptState.CUT_OFF, ReceiptState.INCONCLUSIVE})
 T = TypeVar("T")
-
-
-class LinkPort(Protocol):
-    """What the Core and the Session use of the link supervisor (session/link.py: LinkSupervisor)."""
-    @property
-    def conn(self) -> int: ...                                 # the installed link's number; 0 before the first
-    @property
-    def up(self) -> bool: ...
-    def submit(self, op: ModelOp) -> bool: ...                 # False when no link is up, or it cannot take this op
-    def on_event(self, ev: ModelEvent, now: float) -> None: ...
-        # every event of the current conn, after the Core handled it: ContextUsage, GoingAway, ResumeToken, Usage, Notice
-        # and Disconnected are the supervisor's alone; the others only inform it (switch points, watchdog)
-    def on_standby(self, conn: int, ev: ModelEvent, now: float) -> bool: ...   # True: the event was accounted for
-    def on_link_changed(self, item: LinkChanged) -> None: ...
-    def on_timer(self, name: str, now: float) -> None: ...     # names that begin with "link:"
-    def on_tick(self, now: float) -> None: ...
-    async def start(self) -> None: ...                         # connect; returns after the start ack
-    def begin_rebase(self, reason: str, *, at_once: bool = False) -> None: ...
-    async def rebase(self, reason: str) -> None: ...
-    async def close(self, *, timeout_s: float) -> bool: ...    # is the usage confirmed?
-    @property
-    def usage(self) -> Mapping[str, float]: ...
-    @property
-    def fenced_ms(self) -> int: ...                            # audio of links that were not the session, in ms
-
-
-class UplinkPort(Protocol):
-    """What the Session uses of the uplink (session/uplink.py: Uplink)."""
-    def on_audio(self, pcm: bytes, now: float) -> None: ...    # caller audio, in the transport's input format
-    async def run(self) -> None: ...                           # the clocked 20 ms loop
 
 
 @dataclass(slots=True, kw_only=True)
@@ -204,6 +180,7 @@ class Utterance:
 class CallerWords:
     """The caller's words of one utterance, or of one turn."""
     started_at: float
+    number: int = 0                                                  # of an utterance: what monitors know it by
     pieces: list[str] = field(default_factory=list)
     ended_at: float = 0.0                                            # when the newest piece arrived
     stopped: bool = False                                            # it began with a stop phrase, which has been acted on
@@ -225,7 +202,7 @@ class Core:
     """Handles one Input at a time, to completion. All session state changes here, on the event loop's thread.
     It is also the Runtime that the components are given."""
     parts: Parts
-    link: LinkPort
+    link: LinkSupervisor
 
     def __init__(self, shell: Shell) -> None:
         self.shell = shell
@@ -253,6 +230,7 @@ class Core:
         self._caller_turns: list[Turn] = []
         self._turn: CallerWords | None = None
         self._utterance: CallerWords | None = None
+        self._caller_number = _CALLER_NUMBERS
         self._ended: CallerWords | None = None                       # the last utterance: a late piece still belongs to it
         self._voice_began: float | None = None                       # the caller's newest voice onset
         self._voice_used = True                                      # it already dates an utterance
@@ -290,7 +268,7 @@ class Core:
         self.muted = False
         self.closing = False
 
-    def attach(self, parts: Parts, link: LinkPort) -> None:
+    def attach(self, parts: Parts, link: LinkSupervisor) -> None:
         """Connect the components. Their optional hooks are set here, because only the Core sees all of them."""
         self.parts, self.link = parts, link
         receipts, stages = parts.receipts, parts.stages
@@ -361,7 +339,7 @@ class Core:
         self._wire_open = False
         self.flush()
 
-    def _contain(self, step: Callable[[], None]) -> None:
+    def _contain(self, step: Callable[[], object]) -> None:
         """A bug in one step must not end the call: the next input finds a session that still works."""
         try:
             step()
@@ -650,7 +628,6 @@ class Core:
             case ports.TimerFired():
                 self._timer(item, now)
             case ports.LinkChanged():
-                self.link.on_link_changed(item)
                 self._end_generation(now)
                 self.speech.on_link(item.up, now)
                 self.call.on_link(item.up, now)
@@ -814,7 +791,8 @@ class Core:
         """Tell the hold how much text the monitors have let through."""
         if utterance is not None and self.parts.player.hold_armed:
             speech = Speech(utterance.text, "", "", utterance.segment, False, 0, self._stage_name())
-            self.parts.player.pass_text(utterance.segment, self.parts.oversight.passed(speech))
+            oversight = self.parts.oversight
+            self.parts.player.pass_text(utterance.segment, oversight.passed(speech), checked=oversight.checked(speech))
 
     def _final_check(self, now: float) -> None:
         utterance = self.utterances.get(self.parts.player.segment)
@@ -864,6 +842,7 @@ class Core:
                 again = receipt.directive
                 if type(again) is Tell and again.trusted:            # "if you have not already told the caller ..."
                     again = ReofferLine(wrap.reoffer_tell(self.tag, again.text), key=again.key, max_wait_s=again.max_wait_s,
+                                        based_on=again.based_on, task_id=again.task_id, task_rev=again.task_rev,
                                         source=again.source)
                 self.offer(receipt, now, again)
 
@@ -920,7 +899,8 @@ class Core:
         if self._utterance is None:
             ended, self._ended = self._ended, None
             if ended is None or now - ended.ended_at >= parts.row.behaviour.transcript_tail_s.value:
-                ended = CallerWords(started)
+                self._caller_number += 1
+                ended = CallerWords(started, self._caller_number)
             self._utterance = ended
         if self._turn is None:
             self._turn = CallerWords(self._utterance.started_at)
@@ -939,7 +919,7 @@ class Core:
         if not small:
             self._heard_since_caller = False
             self._await_reply(started, now)
-        partial = Speech(so_far, text, "", parts.player.segment, False, 0, self._stage_name())
+        partial = Speech(so_far, text, "", self._utterance.number, False, 0, self._stage_name())
         self._apply(parts.oversight.on_caller_partial(partial, self.view(), now), "monitor", now)
         if not parts.approvals.on_caller_words(text, started, now) and not small:
             parts.bridge.on_caller_words(text, started, self._voiced_since_handoff, now)
@@ -972,7 +952,7 @@ class Core:
         parts, said = self.parts, self._utterance
         if said is not None and said.pieces:                         # else its transcript is still on the way
             self._utterance, self._ended = None, said if self._voice_began is not None else None
-            final = Speech(said.text, "", "", parts.player.segment, True, 0, self._stage_name())
+            final = Speech(said.text, "", "", said.number, True, 0, self._stage_name())
             self._apply(parts.oversight.on_caller_partial(final, self.view(), now), "monitor", now)
             if not parts.approvals.on_utterance_end(said.text, said.started_at, now):
                 parts.bridge.on_utterance_end(said.text, said.started_at, now)
@@ -1020,14 +1000,34 @@ class Core:
             self.parts.receipts.close(receipt.id, ReceiptState.DELIVERED, "it is in the start prompt", now)
         else:
             if isinstance(directive, Note | Guide) and not isinstance(directive, _PASSING) and directive.lifetime != "once":
-                if self.parts.store.unchanged(directive):
+                if self.parts.store.unchanged(directive) and self._handed_over(directive):
                     self.parts.receipts.close(receipt.id, ReceiptState.DELIVERED, "unchanged", now)
                     return
                 old = self.parts.store.add(directive, receipt.id)
                 if old is not None and (said := self._still_said(old)) is not None:
                     self._replaced[receipt.id] = said
                 self._lasting[receipt.id] = receipt
+            self._outdate(receipt, now)
             self.offer(receipt, now)
+
+    def _outdate(self, newer: Receipt, now: float) -> None:
+        """A line or fact that has left already is still judged, but its older words are not sent again after the newer
+        ones: not as a second try, on this connection or the next, and not as a fallback."""
+        directive, receipts = newer.directive, self.parts.receipts
+        if directive.key is None or type(directive) not in _RETRIED:
+            return
+        for old in receipts.open_receipts():
+            if old is newer or type(old.directive) is not type(directive) or old.directive.key != directive.key:
+                continue
+            if old.attempts > 1 and old.state is ReceiptState.HELD:                # its second try is waiting
+                receipts.close(old.id, ReceiptState.SUPERSEDED, f"replaced by {newer.id}, which has the same key", now)
+            elif old.state is not ReceiptState.HELD:                               # a first try that waits: see offer()
+                old.directive, old._requeued = replace(old.directive, retry=0, otherwise=None), True
+
+    def _handed_over(self, directive: Directive) -> bool:
+        """Has the note in force with this key reached the model? One that waits or was refused proves nothing."""
+        return any(held.in_force and type(held.directive) is type(directive) and held.directive.key == directive.key
+                   and held.state in _ARRIVED for held in self._lasting.values())
 
     def offer(self, receipt: Receipt, now: float, directive: Directive | None = None, *, at_once: bool = False) -> None:
         """Queue a directive for its moment. `at_once`: for an open gate only."""
@@ -1046,12 +1046,16 @@ class Core:
         receipt = next((held for held in self._lasting.values() if held.directive is old), None)
         if receipt is None:
             return None
-        return old if receipt.timing.sent is not None else self._replaced.pop(receipt.id, None)
+        return old if self._was_said(receipt) else self._replaced.pop(receipt.id, None)
+
+    def _was_said(self, receipt: Receipt) -> bool:
+        """Is it in the model's context? Not when it never left, or when the provider rejected it."""
+        return receipt.timing.sent is not None and receipt.state is not ReceiptState.REFUSED
 
     def _end(self, receipt: Receipt) -> None:
         """No longer in force. What never left needs no retraction, but what it was to replace is still in the context."""
         ended, before = self.parts.store.end(receipt.id), self._replaced.pop(receipt.id, None)
-        due = ended if receipt.timing.sent is not None else before
+        due = ended if self._was_said(receipt) else before
         if due is not None:
             self._retract(due)
 
@@ -1157,6 +1161,8 @@ class Core:
             for receipt in changed.values():
                 self._announce(receipt)
                 self.emit(DirectiveState(record=receipt.record(), cause=receipt.id))
+                if receipt.state is ReceiptState.REFUSED:            # the provider rejected it: it is not in force
+                    self._end(receipt)
                 if receipt.settled:
                     self.parts.delivery.withdraw(receipt.id)
                     self.parts.verifier.cancel(receipt.id)
@@ -1203,8 +1209,8 @@ class Core:
                 self.parts.bridge.stop(action.reason or source, now)
             elif isinstance(action, EndCall):
                 self.call.end_call(action.after, action.reason or source, now)
-            else:
-                self.issue(action)
+            else:                                                    # a wrong argument (E101) costs only this action
+                self._contain(functools.partial(self.issue, action))
 
     def _block(self, block: Block, utterance: Utterance | None, now: float) -> None:
         """A monitor said no: deny writes, silence the output, then put it right."""

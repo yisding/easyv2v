@@ -74,7 +74,7 @@ async def test_core_step_order_per_input() -> None:
         (ports.ToolDone(at=rig.now, task_id="t1", call_id="c1", ok=True), ["Bridge.on_tool_done"]),
         (ports.ReviewDone(at=rig.now, director="d", based_on=1, stage_rev=0, result=None), ["Oversight.on_review"]),
         (ports.MonitorVerdict(at=rig.now, monitor="m", segment=1, result=None), ["Oversight.on_verdict"]),
-        (ports.LinkChanged(at=rig.now, conn=1, up=True), ["Link.on_link_changed"]),
+        (ports.LinkChanged(at=rig.now, conn=1, up=True), []),
         (ports.AppCommand(at=rig.now, name="stop_task"), ["Bridge.stop"]),
     ]
     for item, expected in table:

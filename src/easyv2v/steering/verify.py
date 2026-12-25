@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 _UNACKED_S = 3.0                                    # an unacked channel: "handed over" this long after the write (5.5)
 _INTERJECTION_MS = 700                              # shorter speech that was heard whole does not use up a window
 _BEFORE_S = 10.0                                    # how far back "it had been said already" looks
+_NEAR = 0.5                                         # share of wrong words up to which a miss is "said wrongly"
 _NO_WORDS = "zq zq zq zq zq"                        # a check that this passes takes any speech at all
 _RANK = (Confidence.LOW, Confidence.MEDIUM, Confidence.HIGH)
 
@@ -77,6 +79,7 @@ class _Speech:
 class _Watch:
     receipt: Receipt
     expect: Expect | None
+    waits: bool                                     # its acknowledgement is still out: nothing said by now answers it
     vague: bool                                     # any speech would do: a match proves little
     placed_at: float
     placed_ms: int | None
@@ -88,6 +91,8 @@ class _Watch:
     unheard: str = ""                               # matching words the caller did not hear
     gap: str = ""
     known: dict[int, int] = field(default_factory=dict)      # utterance under way at the placement -> its text by then
+    said: dict[int, str] = field(default_factory=dict)       # utterance -> the words heard of it that did not match
+    broke: bool = False                             # its check raised, and that was reported
 
 
 class Verifier:
@@ -98,6 +103,7 @@ class Verifier:
     def __init__(self, row: ModelRow, language: str) -> None:
         self.allows: Callable[[str], str | None] | None = None
         self._language = language
+        self._reads_numbers = _text.has_table(language)    # "tres" is 3 only where the number words are known
         self._times = row.capabilities.transcript_times
         self._tail_s: float = row.behaviour.transcript_tail_s.value
         self._spoken_s: float = row.behaviour.spoken_window_s.value
@@ -114,13 +120,9 @@ class Verifier:
     # ---- what the Core reports ----
     def watch(self, receipt: Receipt, *, placed_at: float, placed_ms: int | None, quiet_line: bool) -> None:
         # placed_ms: the ack's end_ms on the provider timeline, where the row has transcript times
-        """Open the window of a receipt. Calling it again moves the placement: first at the write, then at the last ack.
-        Receipts that left in the same operations are watched with it."""
-        for one in (receipt, *getattr(receipt, "_batch", ())):
-            if not one.settled:
-                self._open(one, placed_at, placed_ms, quiet_line)
-
-    def _open(self, receipt: Receipt, placed_at: float, placed_ms: int | None, quiet_line: bool) -> None:
+        """Open the window of a receipt. Calling it again moves the placement: first at the write, then at the last ack."""
+        if receipt.settled:
+            return
         directive = receipt.directive
         expect = directive.expect or default_check(directive, self._language)
         waits_for_ack = self._acks.get(receipt.plan.route, False) and not any(
@@ -136,12 +138,12 @@ class Verifier:
         else:
             wait_s = min(expect.window.seconds, self._spoken_s) if spoken and expect.window == Window() else (
                 expect.window.seconds)
-        watch = _Watch(receipt, expect, _is_vague(directive, expect, self._language), placed_at, placed_ms, quiet_line,
-                       placed_at + wait_s, gap=gap)
-        if expect is not None:
-            watch.already_true = any(expect.match(said) for number, speech in self._speech.items()
+        watch = _Watch(receipt, expect, waits_for_ack, _takes_anything(expect) and not isinstance(directive, GreetingLine),
+                       placed_at, placed_ms, quiet_line, placed_at + wait_s, gap=gap)
+        if expect is not None and not waits_for_ack:
+            watch.already_true = any(self._match(watch, said) for number, speech in self._speech.items()
                                      if (said := self._before(watch, speech, placed_at)))
-            if not self._times and expect.polarity == "must" and not expect.match(_NO_WORDS):
+            if placed_ms is None and expect.polarity == "must" and not _takes_anything(expect):
                 watch.known = {number: len(speech.heard + speech.unheard) for number, speech in self._speech.items()
                                if not speech.ended and not speech.before_link}
         self._watches[receipt.id] = watch
@@ -243,6 +245,8 @@ class Verifier:
         return found
 
     def _compare(self, watch: _Watch, number: int, speech: _Speech, now: float) -> list[Verdict]:
+        if watch.waits and watch.expect is not None:
+            return []                                      # the model has not been given it yet (5.5: the ack places it)
         after = [piece for piece in speech.pieces if watch.placed_ms is not None and piece.start_ms >= watch.placed_ms]
         by_piece = self._by_piece(watch)
         joined = not by_piece and speech.started_at < watch.placed_at
@@ -266,9 +270,9 @@ class Verifier:
                 watch.quiet_line = False
                 found.append(self._verdict(watch, Evidence(EvidenceKind.SPOKE, now, heard, confidence=Confidence.LOW)))
         expect = watch.expect
-        if expect is not None and heard and expect.match(heard):
+        if expect is not None and heard and self._match(watch, heard):
             kind = EvidenceKind.MATCH_HEARD if expect.polarity == "must" else EvidenceKind.VIOLATION
-            effect = self._effect(expect, after, now) if by_piece else now
+            effect = self._effect(watch, after, now) if by_piece else now
             sure = Confidence.LOW if watch.vague or joined else Confidence.HIGH if by_piece else Confidence.MEDIUM
             evidence = Evidence(kind, effect, heard.strip(), confidence=min(sure, speech.confidence, key=_RANK.index),
                                 already_true=watch.already_true)
@@ -276,22 +280,37 @@ class Verifier:
                 watch.receipt._observe(confidence=Confidence.LOW)        # when the words were heard is interpolated
             found.append(self._end(watch, evidence, effect))
             return found
+        watch.said[number] = heard.strip()
         lost = everything.strip() != heard.strip()
-        if expect is not None and lost and expect.match(everything):
+        if lost and self._match(watch, everything):
             watch.unheard = everything.strip()
         if speech.ended and not joined and number not in watch.used and (speech.ms >= _INTERJECTION_MS or lost):
             watch.used[number] = speech.at
         return found
 
-    @staticmethod
-    def _effect(expect: Expect, after: list[_Piece], now: float) -> float:
+    def _match(self, watch: _Watch, said: str) -> bool:
+        """The check may be the app's own code. One that raises proves nothing, and it must not stop the other watches."""
+        if watch.expect is None:
+            return False
+        try:
+            return bool(watch.expect.match(said))
+        except Exception as failure:
+            if not watch.broke:
+                watch.broke = True
+                why = f"the check {watch.expect.label!r} raised {type(failure).__name__}: {failure}"
+                watch.gap = watch.gap or why
+                if watch.receipt._book is not None:
+                    watch.receipt._book._problem(watch.receipt, "check_failed", why)
+            return False
+
+    def _effect(self, watch: _Watch, after: list[_Piece], now: float) -> float:
         """When the piece that completed the match was played."""
         said = ""
         for piece in after:
             if piece.played_at is None or piece.played_at > now:
                 continue
             said += piece.text
-            if expect.match(said):
+            if self._match(watch, said):
                 return piece.played_at
         return now
 
@@ -305,14 +324,21 @@ class Verifier:
         return speech.heard if speech.started_at < watch.placed_at else ""
 
     def _still_speaking(self, watch: _Watch, now: float) -> bool:
-        """An utterance of the window is under way: wait for its end, up to the hard limit of the window."""
-        if watch.expect is None or now >= watch.placed_at + watch.expect.window.seconds:
+        """An utterance of the window is under way, or its words are still to come: wait, up to the window's hard limit."""
+        if watch.expect is None or watch.waits or now >= watch.placed_at + watch.expect.window.seconds:
             return False
+        if any(now < speech.at + self._tail_s for speech in self._wordless(watch)):
+            return True
         if watch.used:
             return True                                    # its transcript tail is still open
         return any(not speech.ended for number, speech in self._speech.items() if speech.started_at >= watch.placed_at
                    or (self._by_piece(watch) and any(piece.start_ms >= (watch.placed_ms or 0) for piece in speech.pieces))
                    or len(speech.heard + speech.unheard) > watch.known.get(number, sys.maxsize))
+
+    def _wordless(self, watch: _Watch) -> list[_Speech]:
+        """The utterances that ended after the placement without a transcript, too long to be an interjection."""
+        return [speech for speech in self._speech.values() if speech.ended and speech.ms >= _INTERJECTION_MS
+                and speech.at > watch.placed_at and not (speech.heard or speech.unheard or speech.pieces)]
 
     # ---- ending ----
     def _verdict(self, watch: _Watch, evidence: Evidence, effect: float | None = None) -> Verdict:
@@ -326,36 +352,63 @@ class Verifier:
         if watch.expect is None and watch.quiet_line and watch.opportunity is None:
             self._quiet[watch.receipt.id] = watch.placed_at
         found = []
-        if watch.gap:
-            found.append(self._verdict(watch, Evidence(EvidenceKind.CHANNEL_GAP, now, watch.gap)))
+        if gap := watch.gap or self._blind(watch):
+            found.append(self._verdict(watch, Evidence(EvidenceKind.CHANNEL_GAP, now, gap)))
         elif watch.unheard:
             found.append(self._verdict(watch, Evidence(EvidenceKind.MATCH_UNHEARD, now, watch.unheard)))
-        return [*found, self._end(watch, Evidence(EvidenceKind.WINDOW_CLOSED, now))]
+        return [*found, self._end(watch, Evidence(EvidenceKind.WINDOW_CLOSED, now, _nearly(watch)))]
+
+    def _blind(self, watch: _Watch) -> str:
+        """Why a miss would say nothing about the voice; "" if it does."""
+        if watch.expect is None:
+            return ""
+        if self._wordless(watch):
+            return "speech without a transcript"
+        asked = re.sub(r"\[task [^\]]*\]", "", str(getattr(watch.receipt.directive, "text", "")))
+        if (not self._reads_numbers and watch.expect.polarity == "must" and any(watch.said.values())
+                and any(map(str.isdigit, asked))):
+            return f"a number may have been said in words, which are not known for language {self._language!r}"
+        return ""
+
+
+def _takes_anything(expect: Expect | None) -> bool:
+    """Does any speech at all pass this check?"""
+    try:
+        return expect is not None and expect.polarity == "must" and bool(expect.match(_NO_WORDS))
+    except Exception:                                      # the app's own code; _match() reports it
+        return False
+
+
+def _nearly(watch: _Watch) -> str:
+    """What was said in the place of the line, if it was close to it."""
+    asked = _own_words(watch.receipt.directive)
+    if watch.expect is None or watch.expect.polarity == "must_not" or not asked:
+        return ""
+    off, said = min(((_text.wer(asked, said), said) for said in watch.said.values()), default=(1.0, ""))
+    return said if off <= _NEAR else ""
 
 
 _FRAME = ("[task ", "This is the whole result")
+
+
+def _own_words(directive: Directive) -> str:
+    """The words to say, without the envelope around an answer or a question."""
+    if isinstance(directive, Say):
+        return directive.line if isinstance(directive.line, str) else directive.line.text
+    text = directive.text if isinstance(directive, Tell | Correct) else ""
+    if isinstance(directive, AnswerLine | QuestionLine):
+        return "\n".join(line for line in text.split("\n") if not line.startswith(_FRAME))
+    return text
 
 
 def default_check(directive: Directive, language: str) -> Expect | None:
     """How a directive that asks to be spoken is checked when it brings no `expect`. Notes and guides are not."""
     if isinstance(directive, StatusLine | IdleLine | ReofferLine | GreetingLine):
         return any_speech()
-    if isinstance(directive, AnswerLine | QuestionLine):   # the envelope around the answer is not something to say
-        lines = [line for line in directive.text.split("\n") if not line.startswith(_FRAME)]
-        return conveys("\n".join(lines), language=language)
     if isinstance(directive, Tell):
-        return conveys(directive.text, language=language)
+        return conveys(_own_words(directive), language=language)
     if isinstance(directive, Say) and directive.exact == "checked":
         return words_of(directive.line)
     if isinstance(directive, Correct) and directive.clip is None:
         return conveys(directive.text, language=language)
     return None
-
-
-def _is_vague(directive: Directive, expect: Expect | None, language: str) -> bool:
-    if expect is None or directive.expect is not None:
-        return False
-    if isinstance(directive, StatusLine | IdleLine | ReofferLine):
-        return True
-    return isinstance(directive, Tell | Correct) and not isinstance(directive, GreetingLine) and (
-        not _text.key_words(directive.text, language))

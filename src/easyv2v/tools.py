@@ -81,9 +81,16 @@ class ToolRule:
     repeatable: bool = False                      # False: the same arguments in one task run once
     ends_call: bool = False                       # the result waits until the caller has heard the goodbye
     gate_timeout_s: float = 20.0                  # how long ToolRule.gate may take before it counts as a denial
-    run_timeout_s: float | None = None            # how long the tool itself may run; None = until the task deadline
+    run_timeout_s: float | None = None            # how long the tool itself may run; None = no limit. The caller is not
+                                                  # kept waiting past the task deadline, or 10 s after "stop"
     status_label: str = ""                        # truthful present-tense label: "checking the schedule"
     when: str = ""                                # "the caller asks for a date": feeds both vendors' voice prompts
+    def __post_init__(self) -> None:
+        effects = typing.get_args(Effect)
+        if self.effect not in effects:                     # a misspelled effect must not pass for a read or a plain write
+            near = did_you_mean(str(self.effect), effects)
+            raise error("E101", effect=str(self.effect), message=f"a tool has no effect {self.effect!r}" + (
+                f"; did you mean {near!r}?" if near else ""), fix=f"use one of {', '.join(effects)}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,14 +133,10 @@ def tool(fn: Any = None, /, **rule: Any) -> Any:
             near = did_you_mean(name, known)
             raise error("E101", option=name, message=f"@tool has no option {name!r}" + (f"; did you mean {near!r}?" if near else ""),
                         fix=f"use one of {', '.join(known)}")
-    effects = typing.get_args(Effect)
-    if rule.get("effect", "write") not in effects:         # a misspelled effect must not pass for a read
-        near = did_you_mean(str(rule["effect"]), effects)
-        raise error("E101", effect=str(rule["effect"]), message=f"@tool has no effect {rule['effect']!r}" + (
-            f"; did you mean {near!r}?" if near else ""), fix=f"use one of {', '.join(effects)}")
+    given = ToolRule(**rule)
 
     def attach(function: Any) -> Any:
-        spec = _build(function, ToolRule(**rule), strict=False)
+        spec = _build(function, given, strict=False)
         try:
             function.__easyv2v_tool__ = spec
         except (AttributeError, TypeError) as problem:     # a builtin, or an object with __slots__

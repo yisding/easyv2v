@@ -54,6 +54,10 @@ class TaskLedger:
         """The words of the same revision, when more of them arrived before its run started."""
         return self._change(task_id, request=request)
 
+    def _at_stage(self, task_id: str, stage_rev: int) -> TaskRecord:
+        """The stage its newest run was told about: a change after that may make the answer out of place."""
+        return self._change(task_id, stage_rev=stage_rev)
+
     def is_current(self, task_id: str, revision: int) -> bool:
         """Asked before every append and every write."""
         return task_id in self._tasks and self._tasks[task_id].revision == revision

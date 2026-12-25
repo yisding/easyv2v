@@ -9,7 +9,7 @@ import hashlib
 import inspect
 import json
 import string
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -63,6 +63,10 @@ class _Denial:
     reason: str
 
 
+class _CannotWait(BaseException):
+    """Thrown into an admission that would have to wait where it may not (tool control ABORT)."""
+
+
 @dataclass(slots=True, eq=False)
 class _Call:
     """One tool call on its way through the pipeline."""
@@ -70,14 +74,14 @@ class _Call:
     rule: ToolRule
     label: str
     asked_at: float
+    given: tuple[str, int, str]                            # _approval() of the arguments it came with
     owner: asyncio.Task[Any] | None = None                 # the task that admitted it; its end is this call's end
     started: bool = False                                  # run() was called
     final: Mapping[str, Any] = field(default_factory=dict)     # the arguments after the gate
     failed_before: bool = False                            # what is replayed is not a success
     parked: bool = False
-    replaced_by: _Call | None = None                       # the same call under another id, admitted before this one ran
     at_once: bool = False                                  # admission may not wait (tool control ABORT)
-    lent: bool = False                                     # run() of a call it replaced ran it
+    replaced: bool = False                                 # by an equal call that was admitted before this one ran
     abandoned: bool = False                                # its owner ended before run() or finished()
     ended: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -115,7 +119,8 @@ class Gateway:
         self._calls: dict[tuple[str, str], _Call] = {}     # (task, call id) -> the newest admitted call
         self._deciding: list[_Call] = []                   # past step 6, not yet ruled on
         self._in_flight: list[_Call] = []                  # admitted, not finished
-        self._approved: set[tuple[str, int, str]] = set()  # calls already approved; forgotten when the call finishes
+        self._approved: dict[tuple[str, int, str], Allow] = {}     # calls already approved, and the ruling; forgotten when
+                                                           # the call finishes
 
     def for_task(self, task_id: str, revision: int, origin: Literal["agent", "voice"] = "agent") -> ToolGateway:
         """The gateway of one run. When an agent accepts steer(), the bridge sets `.revision` of the returned object."""
@@ -161,7 +166,7 @@ class Gateway:
     async def ask(self, task_id: str, revision: int, question: Question, *, tool: str | None = None,
                   arguments: Mapping[str, Any] | None = None) -> Reply:
         """What BrainContext.ask() does. For a pause that names a tool, ToolRule.gate decides, else Session(approvals=),
-        else the caller. An approval is remembered, so admission does not put the same question again."""
+        else the caller. An approval is remembered with its arguments, so admission does not ask anybody again."""
         if tool is None:
             return self._no_question(task_id, revision) or await self._approvals.ask(task_id, question)
         entry = self._entry(task_id, revision, "agent", tool, arguments or {}, "")
@@ -174,7 +179,7 @@ class Gateway:
             if isinstance(ruling, _Denial):
                 return Reply("no", ruling.reason)
             if isinstance(ruling, Allow):
-                self._approved.add(_approval(entry.call))
+                self._approved[entry.given] = ruling
                 return Reply("yes")
             asked, values = _question(ruling), _values_in(ruling.question, entry.call.arguments)
         else:
@@ -187,7 +192,7 @@ class Gateway:
             return Reply(_REPLY_FOR.get(denial.rule, "no"), denial.reason)
         reply = await self._approvals.ask(task_id, asked, values=values)
         if reply.approved:
-            self._approved.add(_approval(entry.call))
+            self._approved[entry.given] = Allow()
         return reply
 
     def _no_question(self, task_id: str, revision: int) -> Reply | None:
@@ -208,6 +213,9 @@ class Gateway:
         self._runtime.emit(ToolRequested(call=entry.call, cause=run.task_id))
         try:
             ruling = await self._decide(entry)
+        except _CannotWait:
+            ruling = _Denial("timeout", f"{name} has to wait for an approval or for the caller, and this agent's tools "
+                                        "cannot wait.")
         except BaseException:                              # the run was cancelled while it waited
             self._record(entry, "denied")
             entry.ended.set()
@@ -216,7 +224,7 @@ class Gateway:
             if entry in self._deciding:
                 self._deciding.remove(entry)
         if isinstance(ruling, _Denial):
-            self._approved -= {_approval(entry.call), _approval(replace(entry.call, arguments=entry.final))}
+            self._forget_approval(entry, entry.final)
             self._record(entry, "denied")
             entry.ended.set()
             return self._deny(entry.call, ruling)
@@ -297,9 +305,9 @@ class Gateway:
             # At once means that run() is never used, so a call under another id may be running although it was not started
             mine = twin.call.id == entry.call.id or (me is not None and twin.owner is me and not entry.at_once)
             if mine and not twin.started and twin in self._in_flight:
-                self._in_flight.remove(twin)               # the same call, gated twice before it ran
+                self._in_flight.remove(twin)               # the same call, gated twice before it ran: only the newer may run
                 self._record(twin, "denied")
-                twin.replaced_by = entry
+                twin.replaced = True
                 twin.ended.set()
             else:
                 await twin.ended.wait()
@@ -337,7 +345,13 @@ class Gateway:
         return not fs.caller_talking and fs.caller_quiet_s * 1000 >= self._policy.write_quiet_ms
 
     async def _gate(self, entry: _Call) -> Allow | _Denial:
-        """Step 8: your code first, then the caller. A question already approved for these arguments is not put again."""
+        """Step 8: your code first, then the caller. Nobody is asked again about arguments that were approved already."""
+        entry.final = entry.call.arguments
+        approved = self._approved.get(entry.given)
+        if approved is not None:
+            if approved.arguments is not None:
+                entry.final = approved.arguments
+            return approved
         ruling: Allow | AskCaller = Allow()
         if entry.rule.gate is not None:
             self._record(entry, "asking")
@@ -346,7 +360,6 @@ class Gateway:
             if isinstance(decided, _Denial):
                 return decided
             ruling = decided
-        entry.final = entry.call.arguments
         if isinstance(ruling, Allow) and ruling.arguments is not None:
             entry.final = ruling.arguments
         final = replace(entry, call=replace(entry.call, arguments=entry.final))
@@ -363,12 +376,12 @@ class Gateway:
             self._record(entry, "asking")
             self._wait_for(entry, "the caller's answer")
             if entry.at_once:
-                await asyncio.sleep(0)                     # _admit_now() ends here: the question must not go out
+                await asyncio.sleep(0)                     # _admit_now() ends it here: the question must not go out
             reply = await self._approvals.ask(entry.call.task_id, asked[0], values=asked[1])
             if not reply.approved:
                 said = f' They said: "{reply.text}".' if reply.text else ""
                 return _Denial(*_NOT_CONFIRMED.get(reply.kind, ("confirm", f"the caller did not confirm.{said}")))
-            self._approved.add(_approval(final.call))
+            self._approved[_approval(final.call)] = Allow()
         return ruling if isinstance(ruling, Allow) else Allow()
 
     async def _ruling(self, gate: GateFn, entry: _Call) -> Allow | AskCaller | _Denial:
@@ -379,7 +392,7 @@ class Gateway:
         token = bind_call(self._runtime.call_handle(entry.call))
         try:
             async with limit or contextlib.nullcontext():
-                ruling = await _call(gate, entry.call, self._runtime.view("tool"), inline=inline)
+                ruling = await _call(gate, (entry.call, self._runtime.view("tool")), inline=inline)
         except Exception as failure:
             if limit is not None and limit.expired():
                 return _Denial("timeout", f"the approval for {name} did not come in time.")
@@ -406,13 +419,19 @@ class Gateway:
             line = f"Shall I go ahead with {rule.status_label or _plain(call.name)}{': ' if details else ''}{details}?"
             values = tuple(text for value in call.arguments.values() for text in _leaves(value))
         else:
+            spec = self._specs.get(call.name)
+            call = replace(call, arguments={**_defaults(spec), **call.arguments})      # what the tool itself will use
             try:
                 if isinstance(confirm, str):
                     line, values = _fill(confirm, call.arguments)
                 else:
-                    line = await _call(confirm, call, inline=entry.at_once or _current_task() is None)
+                    line = await _call(confirm, (call,), inline=entry.at_once or _current_task() is None)
                     values = _values_in(line, call.arguments)
             except Exception as failure:
+                if isinstance(confirm, str) and isinstance(failure, KeyError) and (
+                        spec is None or failure.args[0] in spec.parameters.get("properties", {})):
+                    return _Denial("arguments", f"the question to the caller names {failure.args[0]!r}, and the call came without "
+                                                f"it. Call {call.name} again with {failure.args[0]!r}.")
                 self._runtime.emit(Problem(code="confirm_failed", message=f"confirm= of {call.name} raised {failure!r}",
                                            fatal=False, cause=call.task_id))
                 return _Denial("gate", f"the question to the caller about {call.name} could not be built.")
@@ -420,43 +439,14 @@ class Gateway:
 
     # ---- running ----
     async def _run(self, task_id: str, call_id: str, invoke: Callable[[], Awaitable[Any]]) -> Any:
+        """RuntimeError for a call that was not allowed. ToolRefused for one that an equal, newer call has replaced: that one
+        runs, and the agent goes on."""
         entry = self._calls.get((task_id, call_id))
-        if entry is not None and entry.replaced_by is not None:
-            return await self._run_twin(entry, invoke)
-        if entry is not None and entry.lent:
-            entry.lent = False
-            return await self._result_of(entry)
+        if entry is not None and entry.replaced:
+            raise ToolRefused(f"The same call of {entry.call.name} was made twice. Only the other one runs.")
         if entry is None or entry.started or not self._resumed(entry):
             raise RuntimeError(f"run({call_id!r}) without an Allow from admit()")
         return await self._start(entry, invoke)
-
-    async def _run_twin(self, entry: _Call, invoke: Callable[[], Awaitable[Any]]) -> Any:
-        """run() of a call that an equal one replaced. The tool runs once, under the newest id. If that has not begun it
-        begins here: an adapter that runs its calls in turn would otherwise wait for a run() it never gets to."""
-        twin = entry
-        while twin.replaced_by is not None:
-            twin = twin.replaced_by
-        if not twin.started and twin in self._in_flight:
-            twin.lent = True
-            await self._start(twin, invoke)
-        ok = False
-        try:
-            result = await self._result_of(twin)
-            ok = True
-        finally:
-            self._runtime.emit(ToolFinished(call_id=entry.call.id, name=entry.call.name, ok=ok, ms=0.0, replayed=True,
-                                            cause=entry.call.task_id))
-        return result
-
-    async def _result_of(self, entry: _Call) -> Any:
-        """Wait for a call that somebody else runs, and take its recorded result."""
-        await entry.ended.wait()
-        done = self._ledger.replay(entry.call.task_id, entry.call.idempotency_key)
-        if done is None:
-            raise ToolRefused(wrap.denied(f"an equal call of {entry.call.name} was not admitted."))
-        if done.status != "ok":
-            raise ToolRefused(_not_again(done))
-        return done.result
 
     async def _start(self, entry: _Call, invoke: Callable[[], Awaitable[Any]]) -> Any:
         call_id = entry.call.id
@@ -512,7 +502,7 @@ class Gateway:
         if entry.parked:
             return
         call, ok = entry.call, status == "ok"
-        self._approved.discard(_approval(call))
+        self._forget_approval(entry, call.arguments)
         self._record(entry, status, result)
         self._runtime.emit(ToolFinished(call_id=call.id, name=call.name, ok=ok, replayed=False, cause=call.task_id,
                                         ms=(self._runtime.now - entry.asked_at) * 1000))
@@ -520,6 +510,10 @@ class Gateway:
             self._runtime.call_handle(call).end_call(reason=call.name)
         if entry.writes:
             self._runtime.post(ToolDone(at=self._runtime.now, task_id=call.task_id, call_id=call.id, ok=ok))
+
+    def _forget_approval(self, entry: _Call, final: Mapping[str, Any]) -> None:
+        for key in (entry.given, _approval(replace(entry.call, arguments=final))):
+            self._approved.pop(key, None)
 
     def _abandon(self, entry: _Call) -> None:
         """The task that admitted a call has ended and nothing reported on the call: it may or may not have run."""
@@ -553,10 +547,12 @@ class Gateway:
                arguments: Mapping[str, Any], call_id: str) -> _Call:
         rule, stage = self._rule(name), self._stages.current
         namespace = task_id if rule.effect == "read" else self._ledger.key_namespace(task_id)
-        key = hashlib.sha256(f"{self._ledger.conversation_id}/{namespace}/{name}/{_canonical(arguments)}".encode())
+        # The session, not the conversation: task ids start again in the caller's next call
+        session = self._runtime.call_handle().session_id
+        key = hashlib.sha256(f"{session}/{namespace}/{name}/{_canonical(arguments)}".encode())
         call = ToolCall(call_id, name, dict(arguments), rule.effect, task_id, revision, stage.name if stage else None,
                         self._stages.revision, origin, key.hexdigest()[:16])
-        return _Call(call, rule, rule.status_label or f"running {name}", self._runtime.now)
+        return _Call(call, rule, rule.status_label or f"running {name}", self._runtime.now, _approval(call))
 
     def _record(self, entry: _Call, status: Literal["asked", "denied", "asking", "running", "ok", "failed", "unknown"],
                 result: Any = None) -> None:
@@ -585,7 +581,8 @@ class Gateway:
             self._specs.setdefault(spec.name, spec)
             return spec.name, spec.run
         assert not isinstance(fn, ToolSpec)
-        return getattr(fn, "__name__", type(fn).__name__), functools.partial(_call, fn)
+        plain = fn
+        return getattr(fn, "__name__", type(fn).__name__), lambda **arguments: _call(plain, arguments=arguments)
 
 
 class _RunGateway:
@@ -606,10 +603,11 @@ class _RunGateway:
 
     def _admit_now(self, name: str, arguments: Mapping[str, Any], call_id: str) -> Allow | Deny | Replayed | None:
         """admit() for an agent whose tools cannot wait (tool control ABORT). Your synchronous code runs here, on the loop.
-        None: the call would have to wait, and was not admitted."""
+        What would have to wait is denied. None: your code did not let the wait be ended; nothing was admitted."""
         admission = self._gateway._admit(self, name, arguments, call_id, at_once=True)
         try:
             admission.send(None)
+            admission.throw(_CannotWait())
         except StopIteration as done:
             ruling: Allow | Deny | Replayed = done.value
             return ruling
@@ -639,11 +637,13 @@ class _RunGateway:
         return await self.run(call_id, lambda: body(**final))
 
 
-async def _call(fn: Callable[..., Any], *args: Any, inline: bool = False, **kwargs: Any) -> Any:
+async def _call(fn: Callable[..., Any], args: Sequence[Any] = (), arguments: Mapping[str, Any] | None = None, *,
+                inline: bool = False) -> Any:
     """Call the developer's function: async on the loop, sync in a worker thread, or inline where nobody can wait for one."""
     if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
-        return await fn(*args, **kwargs)
-    result = fn(*args, **kwargs) if inline else await asyncio.to_thread(fn, *args, **kwargs)
+        return await fn(*args, **(arguments or {}))
+    ready = functools.partial(fn, *args, **(arguments or {}))
+    result = ready() if inline else await asyncio.to_thread(ready)
     return await result if inspect.isawaitable(result) else result
 
 
@@ -692,6 +692,12 @@ def _say(value: Any) -> str:
     return " ".join(_leaves(value)) or "none"
 
 
+def _defaults(spec: ToolSpec | None) -> dict[str, Any]:
+    """The arguments that a tool fills in itself when the call leaves them out."""
+    properties = {} if spec is None else spec.parameters.get("properties", {})
+    return {name: schema["default"] for name, schema in properties.items() if isinstance(schema, Mapping) and "default" in schema}
+
+
 def _fill(template: str, arguments: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:
     """The filled-in question template and the values in it, as they are written there."""
     formatter, line, values = string.Formatter(), "", list[str]()
@@ -699,7 +705,8 @@ def _fill(template: str, arguments: Mapping[str, Any]) -> tuple[str, tuple[str, 
         line += literal
         if name is not None:
             value = formatter.convert_field(formatter.get_field(name, (), arguments)[0], conversion)
-            shown = _say(value) if not spec and isinstance(value, Mapping | list | tuple) else format(value, spec or "")
+            plain = not spec and (value is None or isinstance(value, Mapping | list | tuple))
+            shown = _say(value) if plain else format(value, spec or "")
             line += shown
             values += [shown] if spec else _leaves(value)
     return line, tuple(values)

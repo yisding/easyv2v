@@ -31,7 +31,7 @@ from easyv2v.models.protocol import (
     WorkCall,
     WorkWithdrawn,
 )
-from easyv2v.models.socket import SocketClosed, WireEngine, open_websocket
+from easyv2v.models.socket import SocketClosed, WireEngine, checked_key, open_websocket
 from easyv2v.models.table import model_row
 
 if TYPE_CHECKING:
@@ -117,7 +117,7 @@ class Descriptor:
                 found, instead = " (OPENAI_API_KEY found)", ", or model=\"openai/gpt-live-1.2\" for the key you have"
             raise error("E201", message=f"{self.name} needs {_KEY}, which is not set{found}",
                         fix=f"export {_KEY}, or pass api_key={instead}; `easyv2v demo` needs no key")
-        return key
+        return checked_key(key, _KEY)
 
     async def start(self, url: str, headers: Mapping[str, str], first: wire.Frame, build: Callable[[JsonSocket], Link]) -> Link:
         """Open the socket, send the first frame and wait for the provider's confirmation."""
@@ -150,7 +150,7 @@ class Descriptor:
         return error("E302" if refused else "E301", model=self.name, message=f"{self.name} {what}: {reason}")
 
 
-_REFUSED_HTTP = frozenset(range(400, 500)) - {408, 425, 429}
+_REFUSED_HTTP = frozenset(range(300, 500)) - {408, 425, 429}         # redirects are not followed
 
 
 class Decoder(Protocol):
@@ -351,6 +351,7 @@ class _BidiDecoder:
         self._previous: str | None = None                  # the newest one that ended
         self._cut = False                                  # it was interrupted, and its server turn is not over
         self._playing: str | None = None                   # it is complete, and its server turn is not over
+        self._late = ""                                    # text that came since: the end of _playing, or a new beginning
 
     def declare(self, tools: Sequence[ToolDecl]) -> None:
         self._declared = tuple(tool.name for tool in tools)
@@ -374,6 +375,7 @@ class _BidiDecoder:
         if content:
             self._content(content, events)
         if call:
+            self._words_of_the_last(events)
             self._calls(call.get("functionCalls") or [], events)
         if "toolCallCancellation" in message:
             ids = tuple(str(id) for id in (message["toolCallCancellation"] or {}).get("ids") or ())
@@ -391,21 +393,26 @@ class _BidiDecoder:
                 if blob.get("data") and str(blob.get("mimeType", "audio/")).startswith("audio/"):
                     self._audio(audio_out(blob["data"], self._format), events)
         if text := (content.get("outputTranscription") or {}).get("text"):
-            # Between `interrupted` and the end of that turn a fragment without audio is a late one of the cut speech.
-            late = self._generation is None and self._cut
-            events.append(Transcript("assistant", text, generation=self._previous if late else self._open()))
+            if self._generation is None and self._playing is not None:
+                self._late += text                         # whose words these are shows in what follows
+            else:
+                # Between `interrupted` and the end of that turn a fragment without audio is a late one of the cut speech.
+                late = self._generation is None and self._cut
+                events.append(Transcript("assistant", text, generation=self._previous if late else self._open()))
         if content.get("generationComplete") and self._generation is not None:
             self._end("complete", events)
         if content.get("interrupted"):
             if self._generation is not None:
                 self._end("interrupted", events)
             elif self._playing is not None:
+                self._words_of_the_last(events)
                 # All of its audio had arrived, but the caller was still hearing it. Reported once, and not after
                 # turnComplete, which the server sends when the audio would have been played.
                 events.append(GenerationEnded(self._playing, "interrupted"))
                 self._playing = None
             self._cut = True
         if content.get("turnComplete"):
+            self._words_of_the_last(events)
             if self._generation is not None:
                 self._end("complete", events)
             self._cut, self._playing = False, None
@@ -418,7 +425,17 @@ class _BidiDecoder:
     def _audio(self, audio: AudioOut, events: list[ModelEvent]) -> None:
         if self._generation is None and len(audio.pcm) <= 4 and not any(audio.pcm):
             return                                         # a leading chunk with nothing in it
-        events.append(AudioOut(audio.pcm, audio.samples, audio.rms, self._open()))
+        generation, late = self._open(), self._late
+        if late:                                           # the audio came first after it: a new speech has begun
+            self._late = ""
+            events.append(Transcript("assistant", late, generation=generation))
+        events.append(AudioOut(audio.pcm, audio.samples, audio.rms, generation))
+
+    def _words_of_the_last(self, events: list[ModelEvent]) -> None:
+        """No audio followed the text, so it is the late end of the generation that was complete before it."""
+        if self._late:
+            events.append(Transcript("assistant", self._late, generation=self._playing))
+            self._late = ""
 
     def _open(self) -> str:
         """The open generation. Ids sort in the order they were given out."""

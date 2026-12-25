@@ -7,13 +7,17 @@ from typing import Any
 
 import pytest
 
-from easyv2v.brains.protocol import Question, Reply
+from easyv2v.app import VoiceApp
+from easyv2v.brains.protocol import BrainContext, BrainTask, Question, Reply
 from easyv2v.bridge.approvals import Approvals
 from easyv2v.bridge.ledger import TaskLedger
 from easyv2v.events import QuestionAnswered, QuestionAsked, TaskChanged
 from easyv2v.profiles import BridgePolicy
 from easyv2v.steering.directives import QuestionLine, Say
 from easyv2v.steering.receipts import ReceiptState
+from easyv2v.testing.rehearse import rehearse
+from easyv2v.testing.script import on_caller
+from easyv2v.tools import tool
 from easyv2v.types import TaskRecord, TaskStatus
 from tests.support.build import BIDI, LIVE, make_clip, make_row
 from tests.support.runtime import FakeReceipt, FakeRuntime
@@ -52,20 +56,32 @@ class Setup:
     def not_heard(self, state: ReceiptState = ReceiptState.FAILED) -> None:
         self.approvals.on_receipt(self.receipt.move(state), None, self.runtime.now)
 
-    def says(self, text: str, *, after: float = 1.0, lasting: float = 0.5, quiet: float = 0.0) -> bool:
-        """The caller speaks: the utterance ends `quiet` seconds after the last voice in their audio."""
+    def says(self, text: str, *, after: float = 1.0, lasting: float = 0.5, quiet: float = 0.0, then: float = 1.0) -> bool:
+        """The caller speaks: the utterance ends `quiet` seconds after the last voice in their audio. Then they are silent
+        for `then` seconds: anything but a no is read when they have finished."""
         self.runtime.advance(after)
         began = self.runtime.now
         taken = self.approvals.on_caller_words(text, began, began)
         self.runtime.advance(lasting + quiet)
         self.runtime.set_floor(self.runtime.floor(), caller_quiet_s=quiet)
-        return self.approvals.on_utterance_end(text, began, self.runtime.now) and taken
+        taken = self.approvals.on_utterance_end(text, began, self.runtime.now) and taken
+        self.silence(then, quiet)
+        return taken
+
+    def silence(self, seconds: float, before: float = 0.0) -> None:
+        self.runtime.set_floor(self.runtime.floor(), caller_quiet_s=before + seconds)
+        self.runtime.advance(seconds)
 
 
 CASES = [
     ("yes", "yes"), ("yes please go ahead", "yes"), ("no", "no"), ("no thanks", "no"), ("stop", "no"),
     ("yes, but Thursday", "unclear"), ("what?", "unclear"), ("yes, how much was it again?", "unclear"),
     ("make it Thursday", "unclear"),
+    # a yes that asks something, or that names what the question did not
+    ("yes Thursday", "unclear"), ("yes fifty five dollars", "unclear"), ("yes to the other account", "unclear"),
+    ("yes what's the price", "unclear"), ("yeah could you repeat that", "unclear"), ("go ahead Thursday", "unclear"),
+    ("yes, fifty dollars", "yes"), ("yes that works", "yes"), ("yes of course", "yes"), ("sounds good, go ahead", "yes"),
+    ("yes, refund the 50 dollars", "yes"),
 ]
 
 
@@ -123,6 +139,65 @@ async def test_question_flow_cases() -> None:
     s.says("yes")
     s.not_heard()
     assert await asked == Reply("timeout")
+
+
+@pytest.mark.parametrize("first,late,kind", [
+    ("yeah", " no", "no"), ("yes", " cancel", "no"), ("yes", " wait", "unclear"), ("yeah hold", " on", "unclear"),
+    ("yes", " Thursday instead", "unclear"), ("I think", " yes", "yes"), ("yes", " please", "yes"),
+])
+async def test_the_last_words_of_a_reply_come_after_its_sound_has_ended(first: str, late: str, kind: str) -> None:
+    s = Setup()
+    asked = await s.ask(Question(ASK.text, clarify=0))
+    s.heard()
+    s.says(first, then=0.3)
+    assert not asked.done()                                # nothing runs on a yes that may go on
+    began = s.runtime.now - 0.8
+    assert s.approvals.on_caller_words(late, began, s.runtime.now)
+    if kind != "no":                                       # that one has closed the question already
+        assert s.approvals.on_utterance_end(first + late, began, s.runtime.now)    # the Core reports it again, whole
+    s.silence(1.0, 0.3)
+    assert await asked == Reply(kind, first + late)        # type: ignore[arg-type]
+
+
+async def test_a_no_counts_at_once_and_a_yes_when_the_caller_has_been_quiet() -> None:
+    s = Setup()
+    asked = await s.ask()
+    s.heard()
+    s.says("no", then=0.0)
+    assert (await asked).kind == "no"
+
+    s = Setup()
+    asked = await s.ask()
+    s.heard()
+    s.says("yes", then=0.6)
+    assert not s.runtime.emitted(QuestionAnswered)
+    s.silence(0.2, 0.6)
+    assert (await asked).approved
+
+    # the caller goes on after a pause, before the yes was taken
+    s = Setup()
+    asked = await s.ask(Question(ASK.text, clarify=0))
+    s.heard()
+    s.says("yes", then=0.4)
+    began = s.runtime.now
+    s.approvals.on_caller_words("no wait", began, began)
+    s.runtime.advance(2.0)                                 # still talking
+    assert not asked.done()
+    s.approvals.on_utterance_end("no wait", began, s.runtime.now)
+    assert await asked == Reply("no", "yes no wait")
+
+    # a yes at the very end of the window is still a yes; one that never comes to an end is not
+    for talking in (False, True):
+        s = Setup()
+        asked = await s.ask(Question(ASK.text, timeout_s=5.0))
+        s.heard()
+        s.says("yes", after=4.0, lasting=0.5, then=0.4)
+        s.runtime.set_floor(s.runtime.floor(), caller_talking=talking, caller_quiet_s=0.4)
+        for _ in range(10):
+            s.runtime.advance(0.6)
+            if not talking:
+                s.silence(0.0, 1.0)
+        assert (await asked).kind == ("timeout" if talking else "yes")
 
 
 async def test_the_question_carries_every_value() -> None:
@@ -255,3 +330,28 @@ async def test_the_listener_hears_of_the_pause_before_the_question_goes_out() ->
     await asked
     assert seen == [(TaskStatus.ASKING, 0), (TaskStatus.RUNNING, 1)]
     s.approvals.on_key("1", s.runtime.now)                 # keys are not answers in this version
+
+
+@pytest.mark.parametrize("like", ["openai/gpt-live-1.2", BIDI])
+@pytest.mark.parametrize("reply,books", [("yes please", True), ("yeah no", False), ("yeah hold on", False), ("yes cancel", False),
+                                         ("yes Thursday instead", False)])
+def test_the_tool_waits_for_the_whole_reply_in_a_real_session(like: str, reply: str, books: bool) -> None:
+    """The last word is transcribed after the sound has ended."""
+    booked: list[str] = []
+
+    @tool(effect="irreversible", confirm="Shall I book {day}?")
+    def book(day: str) -> str:
+        """Book a day."""
+        booked.append(day)
+        return f"{day} is booked"
+
+    async def agent(task: BrainTask, ctx: BrainContext) -> str:
+        return str(await ctx.tools.call(book, day="Friday"))
+    app = VoiceApp("You are a receptionist.", agent=agent, agent_can=["book"], journal=False)
+    with rehearse(app, agent=agent, like=like, script=[on_caller("book").hands_off()]) as call:
+        call.caller_says("please book me in")
+        call.run_until(lambda rehearsal: rehearsal.voice_said("Shall I book Friday"), limit_s=30.0)
+        call.run_for(1.0)
+        call.caller_says(reply)
+        call.run_for(5.0)
+        assert booked == (["Friday"] if books else [])

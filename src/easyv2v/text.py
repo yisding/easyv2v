@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import functools
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -26,6 +27,9 @@ class _Table:
     A field named `*_re` is a regular expression over normalised text, matched on whole words. An empty field switches
     its detector off. Every detector errs towards the harmless mistake, which its comment names."""
     numbers: Mapping[str, int] = field(default_factory=dict)       # every number word 0-99: {"twenty one": 21}
+    signs: Mapping[str, str] = field(default_factory=dict)         # {"$": "dollars"}: "$45" is said "45 dollars"
+    scales: tuple[tuple[str, int], ...] = ()      # small first; group 1 is how many: "2 hundred and 50" is 250
+    figures: tuple[tuple[str, str], ...] = ()     # other spellings of a number, once its words are digits: "5th" is 5
     stop_words: frozenset[str] = frozenset()      # words of five letters or more that say nothing about the content
     small_words: frozenset[str] = frozenset()     # fillers, greetings, thanks, pronouns: an utterance of these is empty
     stop: tuple[str, ...] = ()                    # stops the voice and the work
@@ -35,8 +39,10 @@ class _Table:
     yes_alone: tuple[str, ...] = ()               # yes only when nothing else is said. A missed yes is asked again
     yes_fillers: tuple[str, ...] = ()             # ignored around a yes_alone phrase; never a yes themselves: "thanks"
     no: tuple[str, ...] = ()
+    calls_off: tuple[str, ...] = ()               # a no, as every stop phrase is, unless the question used the word
     negation_re: str = ""                         # every other word that negates: "hasn't". In a reply it is a no
     reservations: tuple[str, ...] = ()            # "but", "instead", "which": a yes with one of these is unclear
+    picks: tuple[str, ...] = ()                   # "next", "other": the same, unless the question used the word
     unsure: tuple[str, ...] = ()                  # "i don't know", "not a problem": unclear although it contains a no
     question_re: str = ""                         # how a question starts, for text without punctuation
     pronoun_one_re: str = ""                      # where a number word is no number: "that one"
@@ -54,6 +60,9 @@ class _Table:
 _UNITS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
          "seventeen eighteen nineteen".split()
 _TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORDINALS = "third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth " \
+            "sixteenth seventeenth eighteenth nineteenth".split()        # "first", "second" only in a date: "one second"
+_MONTHS = "january|february|march|april|june|july|august|september|october|november|december"           # "you may first ..."
 _WORK = r"(?:check|look(?! forward)|see(?! you)|find|book|rebook|cancel|change|move|update|reschedule|schedule|arrange|sort|pull|" \
         r"verify|send|order|refund|transfer|connect|process|fix|set|add|search|fetch|submit|reserve|issue|remove|pass|" \
         r"take care|(?:take|have) a (?:quick )?look|ask(?! you)|get(?! your| this straight)|put(?! it this)|make(?! sure you))"
@@ -66,7 +75,20 @@ _TABLES: Mapping[str, _Table] = {"en": _Table(
     numbers={**{word: value for value, word in enumerate(_UNITS)},
              **{word: 10 * value for value, word in enumerate(_TENS, 2)},
              **{f"{tens} {unit}": 10 * value + _UNITS.index(unit)
-                for value, tens in enumerate(_TENS, 2) for unit in _UNITS[1:10]}},
+                for value, tens in enumerate(_TENS, 2) for unit in _UNITS[1:10]},
+             **{word: value for value, word in enumerate(_ORDINALS, 3)},
+             **{f"{tens[:-1]}ieth": 10 * value for value, tens in enumerate(_TENS, 2)},
+             **{f"{tens} {place}": 10 * value + unit for value, tens in enumerate(_TENS, 2)
+                for unit, place in enumerate(["first", "second", *_ORDINALS[:7]], 1)}},
+    signs={"$": "dollars", "\u20ac": "euros", "\u00a3": "pounds", "%": "percent"},
+    scales=((r"(?:(\d+)|a) hundred", 100), (r"(?:(\d+)|a) thousand", 1000)),
+    figures=((r"\b(\d+)(?:st|nd|rd|th)\b", r"\1"), (r"\b(\d+) point (\d+)\b", r"\1.\2"),
+             (r"\((\d{3})\) ?(?=\d{3}\b)", r"\1 "),                   # "(555) 123-4567"
+             (r"\b0(\d)(?=:\d\d\b)", r"\1"), *((rf"\b{hour}(?=:\d\d\b)", str(hour - 12)) for hour in range(13, 24)),   # "15:30"
+             *((rf"\b{word}(?= of (?:may|{_MONTHS})\b)|(?P<month>\b(?:{_MONTHS}) (?:the )?){word}\b", rf"\g<month>{day}")
+               for word, day in (("first", 1), ("second", 2))),
+             (r"\b(\d{1,2}):00\b", r"\1"), (r"\.00(?= (?:dollar|euro|pound))", ""),
+             (r"\b(\d+) (dollar|euro|pound)s? and (\d\d) (?:cents|pence)\b", r"\1.\3 \2s")),
     stop_words=frozenset(
         "about above actually after again against almost along already alright also although always another anyone "
         "anything around because become becomes been before behind being below between beyond both cannot certainly "
@@ -100,11 +122,12 @@ _TABLES: Mapping[str, _Table] = {"en": _Table(
                "that's good", "that's great", "that's perfect", "you can", "i do", "i would", "it is", "confirm",
                "affirmative"),
     yes_fillers=("uh", "um", "oh", "well", "then", "thanks", "thank you", "sir", "ma'am"),
-    no=("no", "nope", "nah", "not", "never", "cannot", "uh uh", "wrong", "incorrect", "negative", "neither", "cancel"),
+    no=("no", "nope", "nah", "not", "never", "cannot", "uh uh", "wrong", "incorrect", "negative", "neither"),
+    calls_off=("cancel",),
     negation_re=r"\w+n't",
-    reservations=("but", "except", "instead", "unless", "however", "although", "if", "rather", "actually", "change",
-                  "make it", "make that", "only", "wait", "hold on", "hang on", "one moment", "one second", "first",
-                  "later", "what", "which", "why", "when", "where", "who", "how"),
+    reservations=("but", "except", "instead", "unless", "however", "although", "if", "rather", "actually",
+                  "make it", "make that", "only", "wait", "hold on", "hang on", "one moment", "one second", "what", "which", "why", "when", "where", "who", "how"),
+    picks=("change", "first", "later", "next", "other", "another", "different", "earlier", "morning", "evening"),
     unsure=("don't know", "do not know", "not sure", "maybe", "perhaps", "i guess", "might", "not a problem",
             "no problem", "no worries", "why not", "don't mind", "let me think", "depends", "pardon", "say again",
             "didn't hear", "didn't catch", "don't understand"),
@@ -166,6 +189,9 @@ _ABBREVIATIONS = frozenset("mr mrs ms dr prof st vs jr sr dept approx tel ext eg
 _HALF_ABBREVIATIONS = frozenset("a.m p.m etc inc ltd co u.s u.k".split())       # these may also end a sentence
 _IDEOGRAPH = re.compile(r"([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])")
 _END = re.compile(r"(?:[.!?\u2026\u061f\u037e]+[\"'\u2019\u201d)\]]*(?=\s|$)|[\u3002\uff01\uff1f\u0964]+[\u300d\u300f\u201d]*)\s*|\n+")
+_FIGURE = r"\d+(?:[.,]\d+)*"
+# Three single digits in a row, four with commas between them, or the groups of a telephone number.
+_DICTATED = re.compile(r"(?<![\w.,:])(?:\d(?:,? \d){3,}|\d(?:[ -]\d){2,}|\d{2,3}(?=(?:[ -]?\d){5})(?:[ -]\d{2,})+)(?!\w|[.,:]\d)")
 _QUESTION_END = re.compile(r"[?\uff1f\u061f\u037e][!?.]*[\"'\u2019\u201d)\]\u300d\u300f]*$")
 
 
@@ -209,20 +235,52 @@ def normalise(text: str) -> str:
 
 def number_words_to_digits(text: str, language: str = "en") -> str:
     # 0-99
-    numbers = _table(language).numbers
-    if not numbers:
-        return text
-    pattern = _any_of(numbers).replace(r"\ ", r"(?:\s+|\s*-\s*)")
-    kept = _table(language).pronoun_one_re or r"(?!)"
-    return re.sub(rf"(?P<kept>{kept})|\b(?:{pattern})\b(?!['\u2019]\w)", lambda found: found[0] if found["kept"] else str(
-        numbers[" ".join(re.split(r"[\s-]+", found[0].lower()))]), text, flags=re.I)
+    """One spelling for each number, so that text and speech can be compared. With a table also "5th", "two hundred and
+    ten", "$45" ("45 dollars") and "3:00" ("3"). In every language a code said digit by digit ("4 7 1 9") is one number."""
+    table = _table(language)
+    if table.numbers:
+        text = _number_words(language).sub(lambda found: found[0] if found["kept"] else str(
+            table.numbers[" ".join(re.split(r"[\s-]+", found[0].lower()))]), text)
+    for sign, name in table.signs.items():
+        text = re.sub(rf"{re.escape(sign)} ?({_FIGURE})|({_FIGURE}) ?{re.escape(sign)}", rf"\1\2 {name}", text)
+    for scale, size in table.scales:
+        text = re.sub(rf"\b{scale}(?: (?:and )?(\d+)(?![\w.:]))?\b", functools.partial(_scaled, size), text, flags=re.I)
+    for pattern, digits in table.figures:
+        text = re.sub(pattern, digits, text, flags=re.I)
+    return _DICTATED.sub(lambda found: re.sub(r"\D", "", found[0]), text)
+
+
+@functools.cache
+def _number_words(language: str) -> re.Pattern[str]:
+    table = _table(language)
+    pattern = _any_of(table.numbers).replace(r"\ ", r"(?:\s+|\s*-\s*)")
+    return re.compile(rf"(?P<kept>{table.pronoun_one_re or r'(?!)'})|\b(?:{pattern})\b(?!['\u2019]\w)", re.I)
+
+
+def _scaled(size: int, found: re.Match[str]) -> str:
+    count, rest = int(found[1] or 1) * size, found[2]
+    if rest is None:
+        return str(count)
+    return str(count + int(rest)) if int(rest) < size else f"{count} {rest}"
 
 
 def key_words(text: str, language: str = "en") -> list[str]:
     """Numbers, capitalised names, and with a table words of five letters or more that are not stop words. Each is a
     word of the normalised text ("dana's", not "dana"), so a text said word for word carries every one of its keys."""
+    return list(_keys(text, language))
+
+
+def key_values(text: str, language: str = "en") -> list[str]:
+    """The key words that no paraphrase replaces: numbers and names. "PM" is none ("in the afternoon"), nor is a written
+    "one" ("you have one booking")."""
+    exempt = {"am", "pm"} if re.search(r"(?<!\d)1(?!\d)", text) else {"am", "pm", "1"}
+    return [word for word, value in _keys(text, language).items() if value and word not in exempt]
+
+
+def _keys(text: str, language: str) -> dict[str, bool]:
+    """Every key word, and whether it is a number or a name."""
     table = _table(language)
-    found: list[str] = []
+    found: dict[str, bool] = {}
     no_names = table.small_words | _ABBREVIATIONS | table.numbers.keys()     # "That One" has no name in it
     shouted = text.isupper()
     starts_sentence = True
@@ -232,9 +290,10 @@ def key_words(text: str, language: str = "en") -> list[str]:
             stem = word.removesuffix("'s")
             known = {word, word.split("'")[0]}
             name = bare[:1].isupper() and not (starts_sentence or shouted or known & no_names)
+            value = name or any(map(str.isdigit, word))
             long = table is not _NO_TABLE and sum(map(str.isalpha, stem)) >= 5 and not known & table.stop_words
-            if (name or long or any(map(str.isdigit, word))) and word not in found and stem != "i":
-                found.append(word)
+            if (value or long) and stem != "i":
+                found[word] = found.get(word, False) or value
         starts_sentence = _ends_sentence(raw)
     return found
 
@@ -350,14 +409,29 @@ def status_question(text: str, language: str = "en") -> bool:
 
 def yes_no(text: str, language: str = "en") -> Literal["yes", "no", "unclear"]:
     """Read a reply, failing closed: a yes has at most eight words, no reservation, and is not a question."""
+    return reply_to("", text, language)
+
+
+def reply_to(question: str, text: str, language: str = "en",
+             stops: Sequence[str] | None = None) -> Literal["yes", "no", "unclear"]:
+    """yes_no() for a question that was read out. A phrase that calls something off is no denial when the question used its
+    word: after "Shall I cancel order 7?" the reply "yes, cancel it" is a yes, and "cancel it" alone is unclear.
+    `stops` replaces the built-in stop phrases, as for stop_phrase()."""
     said, table = normalise(text), _table(language)
     if _search(_any_of(table.unsure), said):
         return "unclear"
-    if _search(_any_of((*table.no, *table.stop)), said) or _search(table.negation_re, said):
+    if _search(_any_of(table.no), said) or _search(table.negation_re, said):
         return "no"
-    if len(said.split()) > 8 or _search(_any_of(table.reservations), said) or trailing_question(text, language):
+    endings = table.stop if stops is None else tuple(filter(None, map(normalise, stops)))
+    called_off = [phrase for phrase in (*table.calls_off, *endings) if _search(re.escape(phrase), said)]
+    asked = normalise(question).split()
+    if any(phrase.split()[0] not in asked for phrase in called_off):
+        return "no"
+    picked = any(word not in asked and _search(re.escape(word), said) for word in table.picks)
+    if len(said.split()) > 8 or picked or _search(_any_of(table.reservations), said) or trailing_question(text, language):
         return "unclear"
-    alone = _only(_any_of((*table.yes, *table.yes_alone, *table.yes_fillers)), said) and _search(_any_of(table.yes_alone), said)
+    whole = _any_of((*table.yes, *table.yes_alone, *table.yes_fillers, *called_off))
+    alone = _only(whole, said) and _search(_any_of(table.yes_alone), said)
     return "yes" if alone or _search(_any_of(table.yes), said) else "unclear"
 
 

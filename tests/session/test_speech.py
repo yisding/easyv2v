@@ -26,6 +26,7 @@ from easyv2v.playback.gate import ClaimKind
 from easyv2v.steering.directives import Say, mentions
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.steering.stages import Stage
+from easyv2v.text import estimate_tokens
 from easyv2v.transports.protocol import KeyPressed
 from tests.session.kit import Call, calling, codes, speaker
 from tests.support import make_clip, make_row
@@ -738,3 +739,72 @@ async def test_every_claim_ends_by_its_deadline() -> None:
         await asyncio.sleep(1.1)
         assert call.core.parts.player.gate.state() == "open"
 
+
+
+# ---- a voice that begins while the caller talks ----------------------------------------------------------------
+@pytest.mark.parametrize("row", [LIVE, DUPLEX])
+async def test_a_voice_that_begins_over_the_caller_yields_to_their_words(row: str) -> None:
+    async with calling(row) as call:
+        call.caller.starts()
+        await asyncio.sleep(1.0)
+        call.voice.say(LONG)
+        await asyncio.sleep(1.0)
+        call.caller.words("actually I also want")                      # as old as the voice: it may have answered them
+        assert not phases(call)
+        await asyncio.sleep(1.0)
+        call.caller.words(" to change the address")
+        await asyncio.sleep(0.02)
+        assert phases(call)[0] == "ducked"
+        await call.until(lambda: "committed" in phases(call), within=1.5)
+        await asyncio.sleep(1.0)
+        assert "ten" not in call.played
+
+
+async def test_steady_noise_does_not_cut_a_voice_that_began_over_it() -> None:
+    async with calling(LIVE) as call:
+        call.caller.starts()                                           # a fan: the detector stays on, and no words come
+        await asyncio.sleep(1.0)
+        call.voice.say("we are open from nine to five on every weekday")
+        await asyncio.sleep(5.0)
+        call.caller.stops()
+        assert not phases(call) and call.played == "we are open from nine to five on every weekday"
+
+
+async def test_a_runaway_correction_does_not_open_what_the_app_closed() -> None:
+    async with calling(LIVE) as call:
+        call.voice.say(LONG * 3, ms_per_word=600)
+        await asyncio.sleep(1.0)
+        call.session.steer.silence(until="resume")
+        await asyncio.sleep(0.5)
+        call.session.steer.correct("We close at four.")
+        await call.until(lambda: [event for event in call.got(Problem) if event.code == "runaway"])
+        heard = call.played
+        await asyncio.sleep(3.0)
+        assert not call.got(OutputReopened) and call.played == heard
+
+
+# ---- quotations that are too long for one append ---------------------------------------------------------------
+async def test_the_note_about_a_long_clip_fits_one_append() -> None:
+    async with calling(LIVE) as call:
+        notice = " ".join(f"word{n}" for n in range(600))
+        clip = make_clip("this call is recorded")
+        call.session.steer.say(Clip(notice, clip.pcm, clip.format, "notice", True))
+        await asyncio.sleep(4.0)
+        assert call.got(ClipPlayed)[0].confirmed and not codes(call)
+        told = next(op.text for op in call.ops(p.AppendRule) if "word0" in op.text)
+        assert estimate_tokens(told) <= 400 and "word0 word1" in told and "word598 word599" in told and " ... " in told
+
+
+async def test_the_note_about_a_long_cut_keeps_the_last_words() -> None:
+    async with calling(LIVE) as call:
+        call.voice.say(" ".join(f"word{n}" for n in range(500)), ms_per_word=100)
+        await asyncio.sleep(47.0)
+        await call.caller.says("stop that please")
+        await asyncio.sleep(3.0)
+        call.voice.shut_up(at_once=True)
+        await asyncio.sleep(0.5)
+        call.voice.say("sorry about that")
+        await asyncio.sleep(1.5)
+        assert not codes(call)
+        note, = notes(call)
+        assert estimate_tokens(note) <= 400 and "word0 " not in note and "word440" in note

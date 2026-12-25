@@ -20,14 +20,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, Unpack, get_args
 
 from easyv2v import events as ev
+from easyv2v.audio.formats import Clip
 from easyv2v.brains.protocol import adapt_agent
-from easyv2v.errors import _REGISTRY, EasyV2VError, Issue, error, explain
+from easyv2v.errors import _REGISTRY, EasyV2VError, Issue, add_extras, error, explain
 from easyv2v.journal.metrics import render_timeline
 from easyv2v.journal.writer import Journal
 from easyv2v.models.table import resolve, voice_model
 from easyv2v.oversight import Monitor
-from easyv2v.profiles import BALANCED, FAST, STRICT, BridgePolicy, Limits, Profile
+from easyv2v.profiles import BALANCED, BridgePolicy, IdlePolicy, Limits, Profile
+from easyv2v.session.options import PROFILES, check_options, tool_names, wrong_kind
 from easyv2v.session.session import Session
+from easyv2v.steering.directives import Say
 from easyv2v.steering.stages import StageMachine
 from easyv2v.text import did_you_mean, has_table
 from easyv2v.tools import ToolRule, tool_spec
@@ -35,15 +38,14 @@ from easyv2v.types import Strength, TaskStatus
 from easyv2v.view import ConversationView, Facts
 
 if TYPE_CHECKING:
-    from easyv2v.audio.formats import Clip, Speaker
+    from easyv2v.audio.formats import Speaker
     from easyv2v.brains.protocol import Brain
     from easyv2v.journal.metrics import SessionReport
     from easyv2v.models.capabilities import ModelRow, Setting
     from easyv2v.models.protocol import ModelLink, SessionSetup, VoiceModel, WireTap
     from easyv2v.models.table import Resolved
     from easyv2v.oversight import DirectorLike
-    from easyv2v.profiles import IdlePolicy, Patience
-    from easyv2v.steering.directives import Say
+    from easyv2v.profiles import Patience
     from easyv2v.steering.stages import Stage
     from easyv2v.tools import GateFn, ToolSpec
     from easyv2v.transports.protocol import Transport, TransportInfo
@@ -92,7 +94,8 @@ class VoiceApp:
                         fix="the first argument is the voice persona; pass your agent as `agent=`")
         options: dict[str, Any] = dict(session_options)
         _check_names(options)
-        _check_kinds(model, facts, options)
+        _check_model(model, facts)
+        check_options(options)
         if conversation_id is not None and not callable(conversation_id):
             raise error("E112", message=f"conversation_id={conversation_id!r} would give every caller the same memory",
                         fix="pass a function of the call: conversation_id=lambda info: info.caller_id")
@@ -138,9 +141,10 @@ class VoiceApp:
         if _inspecting:                                              # as run(): the CLI only looks
             return
         found = self._examine(mode, transport_options)
-        for problem in found.problems:
-            if _blocks(problem):
-                raise problem
+        if blocking := [problem for problem in found.problems if _blocks(problem)]:
+            for other in blocking[1:]:
+                blocking[0].add_note(f"Also {other.code}: {other.message}\n  Fix: {other.fix}")
+            raise blocking[0]
         if _talks():
             print(_banner(self, found, "local" if mode == "local" else f"{mode} on :{port}"), file=sys.stderr)
         for problem in found.problems:
@@ -155,6 +159,8 @@ class VoiceApp:
         """The Session of one call, not started. `overrides` replace the app's own options for this call."""
         changes: dict[str, Any] = dict(overrides)
         _check_names(changes)
+        _check_model(self.model, None)
+        check_options(changes)
         facts = self._facts() if callable(self._facts) else self._facts
         info = transport.info
         session = Session(
@@ -195,7 +201,7 @@ class VoiceApp:
         found = _Found(_transport_for(mode, transport_options or {}))
         options, attempt = self._options_with({}), found.attempt
         given = options.get("profile", BALANCED)
-        found.profile = profile = _PROFILES.get(given, BALANCED) if isinstance(given, str) else given
+        found.profile = profile = PROFILES.get(given, BALANCED) if isinstance(given, str) else given
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             model = attempt(lambda: voice_model(self.model))
@@ -219,7 +225,8 @@ class VoiceApp:
         found.specs = tuple(spec.name for spec in specs)
         own = getattr(found.brain, "tool_specs", ())       # the agent runs these itself; the voice model does not see them
         rules = {spec.name: spec.rule for spec in (*own, *specs)} | dict(options.get("tool_rules") or {})
-        found.rules = rules | {name: replace(rules.get(name, ToolRule()), effect="read") for name in options.get("read_only", ())}
+        reads = attempt(lambda: tool_names(options.get("read_only", ()))) or ()
+        found.rules = rules | {name: replace(rules.get(name, ToolRule()), effect="read") for name in reads}
         for notice in caught:
             found.add(_from_warning(str(notice.message)))
         for advice in _advice(self, found, options):
@@ -230,12 +237,6 @@ class VoiceApp:
 _log = logging.getLogger("easyv2v")
 _T = TypeVar("_T")
 _PREFIX = "EASYV2V_"
-_PROFILES: Mapping[str, Profile] = {profile.name: profile for profile in (FAST, BALANCED, STRICT)}
-_LISTS = ("tools", "read_only", "agent_can", "delegate_when", "dont_delegate_when", "stages", "directors", "monitors")
-_KINDS: Mapping[str, tuple[type, str, bool]] = {           # option -> (what it takes, in words, whether None is taken too)
-    "tool_rules": (Mapping, "a mapping of tool names to ToolRule", True), "behaviour": (Mapping, "a mapping", True),
-    "provider_options": (Mapping, "a mapping", True), "bridge": (BridgePolicy, "a BridgePolicy", False),
-    "limits": (Limits, "a Limits", False)}
 _ECHOES = ("headset", "aec", "open")
 _CALL_HANDLE = ("steer", "facts", "conversation_id")       # protocols, so they are known by what they have
 _TRANSPORT = ("info", "playhead", "write", "events")
@@ -301,31 +302,14 @@ def _check_names(options: Mapping[str, Any]) -> None:
             near = did_you_mean(name, [*known, "model", "agent", "conversation_id", "facts", "deps"])
             raise error("E101", option=name, message=f"there is no option {name!r}" + (f"; did you mean {near!r}?" if near else ""),
                         fix=f"write {near}=" if near else f"use one of {', '.join(known)}")
-        if name in _LISTS and (isinstance(value, str) or not isinstance(value, Sequence)):
-            shown = repr(value) if isinstance(value, str) else getattr(value, "__name__", type(value).__name__)
-            raise error("E111", option=name, message=f"{name}= takes a list, not {shown}", fix=f"write {name}=[{shown}]")
 
 
-def _check_kinds(model: object, facts: object, options: Mapping[str, Any]) -> None:
-    """Values of a kind that would only fail deep inside a call, with a traceback. mypy sees them; not everybody runs it."""
-    def wrong(name: str, takes: str, value: object, fix: str) -> EasyV2VError:
-        given = value.__name__ if callable(value) and hasattr(value, "__name__") else type(value).__name__
-        return error("E101", option=name, message=f"{name}= takes {takes}, not {given}", fix=fix)
-
+def _check_model(model: object, facts: object) -> None:
     if not isinstance(model, str) and not all(callable(getattr(model, name, None)) for name in ("row", "check", "connect")):
         raise error("E102", message=f"model= takes the name of a voice model or a VoiceModel, not {type(model).__name__}",
                     fix='name the voice, for example model="openai/gpt-live-1.2", and pass your agent as `agent=`')
     if facts is not None and not isinstance(facts, Mapping) and not callable(facts):
-        raise wrong("facts", "a mapping, or a function that returns one", facts, "write facts={...} or facts=lambda: {...}")
-    for name, (kind, takes, or_none) in _KINDS.items():
-        if name in options and not isinstance(options[name], kind) and not (or_none and options[name] is None):
-            raise wrong(name, takes, options[name], f"pass {takes}")
-    for name, rule in (options.get("tool_rules") or {}).items():
-        if not isinstance(rule, ToolRule):
-            raise wrong("tool_rules", "a ToolRule for each tool", rule, f"write tool_rules={{{name!r}: ToolRule(...)}}")
-    for monitor in options.get("monitors", ()):
-        if not isinstance(monitor, Monitor):               # a director may be a bare function; a monitor may not
-            raise wrong("monitors", "Monitor objects", monitor, "wrap the check: monitors=[Monitor(check)]")
+        raise wrong_kind("facts", "a mapping, or a function that returns one", facts, "write facts={...} or facts=lambda: {...}")
 
 
 def _explained(code: str) -> str:
@@ -379,9 +363,9 @@ def _transport_for(mode: Mode, options: Mapping[str, Any]) -> Any:
 def _check_audio(info: TransportInfo) -> None:
     """What LocalTransport.open() would say, before a session is paid for."""
     if importlib.util.find_spec("sounddevice") is None:
-        raise error("E202", message="the microphone and speaker need the package sounddevice", fix='uv add "easyv2v[local]"')
+        raise error("E202", message="the microphone and speaker need the package sounddevice", fix=add_extras("local"))
     if info.echo == "aec" and importlib.util.find_spec("livekit") is None:
-        raise error("E202", message='echo="aec" needs the package livekit', fix='uv add "easyv2v[aec]"')
+        raise error("E202", message='echo="aec" needs the package livekit', fix=add_extras("aec"))
 
 
 def _from_warning(text: str) -> EasyV2VError | None:
@@ -391,7 +375,7 @@ def _from_warning(text: str) -> EasyV2VError | None:
 
 
 # ---- warnings ------------------------------------------------------------------------------------------------
-_ORDER = re.compile(r"\s*(please\s+)?(greet|say|ask|introduce|mention|explain|inform|remind|tell (?!me\b|us\b)|"
+_ORDER = re.compile(r"\s*(please\s+)?(greet|say|introduce|mention|explain|inform|remind|(ask|tell)\b(?! (me|us)\b)|"
                     r"(begin|start|open) (by|with)\b|be (warm|friendly|polite|brief|kind)\b)", re.I)
 _SCHEMA = re.compile(r"""["'](parameters|properties|inputSchema|input_schema)["']\s*:|["']type["']\s*:\s*["']function["']""")
 _STEP = re.compile(r"^\s*(\d+[.)]|step \d+)\s", re.I | re.M)

@@ -237,6 +237,26 @@ async def test_frequent_recovery_points_at_the_wording() -> None:
     assert len(warnings) == 1 and "never-handed-over" in warnings[0].message
 
 
+async def test_a_handoff_that_only_came_late_is_not_a_missed_one() -> None:
+    """The voice says a sentence before it calls the tool: recovery is first, and the hand-off is adopted."""
+    for missed in (0, 2):
+        rig = Rig(BIDI, triage=lambda view: True)
+        for index in range(8):
+            rig.say(f"Request number {index}.")
+            rig.caller_settled()
+            rig.exchange_settled()
+            await rig.turn()
+            if index >= missed:
+                rig.call(tool="ask_agent", request=f"Request number {index}.")
+            rig.agent.runs[-1].answer(Answer("", status="nothing_to_do"))
+            await rig.advance(1.0)
+        assert len(_rules(rig)) == 8 and len(rig.runtime.emitted(HandoffAdopted)) == 8 - missed
+        warnings = [event.message for event in rig.runtime.emitted(Problem) if event.code == "recovery_often"]
+        assert len(warnings) == (1 if missed else 0)
+        if missed:
+            assert warnings[0].startswith("2 of 5 caller turns were never handed over") and "(3 more " in warnings[0]
+
+
 async def test_a_failing_triage_is_reported() -> None:
     def broken(view: Any) -> bool:
         raise KeyError("x")
@@ -283,7 +303,7 @@ async def test_bidi_recovery_uses_the_same_rules() -> None:
 
 # ---- the reply to a question is not a new request (6.8) ----
 async def _asked(rig: Rig, reply: str = "Yes.") -> None:
-    """The agent asks, the question is heard, the caller replies."""
+    """The agent asks, the question is heard, the caller replies and has finished: a yes waits for that."""
     rig.say("Book me in on Thursday.")
     rig.call(tool="ask_agent", request="Book me in on Thursday.")
     await rig.silence(1.0, step=0.1)
@@ -293,7 +313,7 @@ async def _asked(rig: Rig, reply: str = "Yes.") -> None:
     rig.approvals.on_receipt(line.move(ReceiptState.OBSERVED), rig.now, rig.now)
     await rig.advance(1.0)
     rig.say(reply)
-    await rig.advance(0.3)
+    await rig.silence(0.8, step=0.1)
 
 
 @pytest.mark.virtual_time
@@ -301,7 +321,7 @@ async def _asked(rig: Rig, reply: str = "Yes.") -> None:
 @pytest.mark.parametrize("after", [0.0, 5.0])
 @pytest.mark.parametrize("tail", ["", " please, go ahead"])
 async def test_a_reply_handed_over_again_starts_no_second_task(name: str, after: float, tail: str) -> None:
-    """The voice hands the caller's "yes" over, 300 ms later: while the task goes on, or when it has just ended. The last
+    """The voice hands the caller's "yes" over, 800 ms later: while the task goes on, or when it has just ended. The last
     words of the reply may arrive after the question was closed on the first."""
     brain = ScriptedBrain(Ask(Question("Shall I book it?")), Wait(after), "It is booked.")
     rig = Rig(name, agent=cast(Any, brain), real_gateway=True)
@@ -384,7 +404,7 @@ async def test_a_tool_the_caller_just_confirmed_is_not_called_twice() -> None:
 
 @pytest.mark.parametrize("like", ["openai/gpt-live-1.2", BIDI, "scripted/turn-based"])
 def test_a_reply_handed_over_again_in_a_real_session(like: str) -> None:
-    """The real transcript timing: the question closes on "yes", "please" comes 200 ms later, then the hand-off."""
+    """The real transcript timing: "please" comes 200 ms after "yes", and the hand-off while the question is still open."""
     agent = ScriptedBrain(Ask(Question("Shall I book the three o'clock slot?")), "It is booked for Friday at three.")
     script = [on_caller("please book").hands_off(), on_caller("yes").hands_off(after_ms=300, ack=None)]
     with rehearse(VoiceApp("You are a receptionist.", agent=agent, journal=False), like=like, script=script) as call:

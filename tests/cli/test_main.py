@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
@@ -82,6 +83,24 @@ def test_help_under_json_leaves_stdout_to_the_envelope(monkeypatch: pytest.Monke
         raise SystemExit(3)
     command(monkeypatch, leaves)                                       # a command that ends the program itself
     assert main(["replay", "call.jsonl"]) == 3
+
+
+def test_the_version_is_printed(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--version"]) == 0
+    assert capsys.readouterr().out == f"easyv2v {surface._version()}\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there is no such pipe")
+@pytest.mark.parametrize("argv", [["docs"], ["docs", "--json"], ["explain", "steering"]])
+def test_a_reader_that_stops_early_is_no_error(argv: list[str]) -> None:
+    reads, writes = os.pipe()
+    os.close(reads)                                                    # as in `easyv2v docs | head -0`
+    try:
+        done = subprocess.run([sys.executable, "-c", "import sys; from easyv2v.cli.main import main; sys.exit(main())", *argv],
+                              stdout=writes, stderr=subprocess.PIPE, text=True, timeout=120)
+    finally:
+        os.close(writes)
+    assert (done.returncode, done.stderr) == (0, "")
 
 
 def test_usage_errors_are_coded(capsys: pytest.CaptureFixture[str]) -> None:
@@ -198,6 +217,18 @@ def test_init_template_test_passes(here: Path, capsys: pytest.CaptureFixture[str
     capsys.readouterr()
     code, checked, _ = envelope(capsys, "doctor", str(project.name) + ":app")
     assert code == 2 and checked["error"]["code"] == "EASYV2V_E501"    # the app lives one directory down
+
+
+def test_a_project_made_from_a_checkout_uses_that_checkout(here: Path, monkeypatch: pytest.MonkeyPatch,
+                                                           capsys: pytest.CaptureFixture[str]) -> None:
+    """The package is on no index yet, so `uv run` in the new project has to find it."""
+    def sources(name: str, origin: Path | str | None) -> Any:
+        monkeypatch.setattr(cli, "installed_from", lambda: origin)
+        assert main(["init", name]) == 0
+        return tomllib.loads((here / name / "pyproject.toml").read_text(encoding="utf-8")).get("tool")
+    assert sources("one", ROOT) == {"uv": {"sources": {"easyv2v": {"path": str(ROOT), "editable": True}}}}
+    assert sources("two", None) is None
+    assert "uv run pytest" in capsys.readouterr().out
 
 
 def test_init_overwrites_nothing(here: Path, capsys: pytest.CaptureFixture[str]) -> None:

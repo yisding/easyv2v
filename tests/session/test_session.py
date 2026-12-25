@@ -41,7 +41,7 @@ from easyv2v.profiles import FAST, BridgePolicy, IdlePolicy
 from easyv2v.session import session as session_module
 from easyv2v.session.ports import Parts
 from easyv2v.session.session import Session
-from easyv2v.steering.directives import Directive, Guide, Note, Retraction, Say, mentions
+from easyv2v.steering.directives import Directive, Guide, Note, Retraction, Say, Tell, mentions
 from easyv2v.steering.receipts import Receipt, ReceiptState
 from easyv2v.steering.stages import Exit, Stage
 from easyv2v.tools import Allow, Deny, ToolRule, tool
@@ -594,3 +594,159 @@ async def test_director_reviews_while_voice_replies() -> None:                  
         await call.until(lambda: any("in a hurry" in op.text for op in call.ops(p.AppendFact)), within=6.0)
         assert call.core.parts.player.producing                          # its note is there while the voice still speaks
         assert len(reviews) == 1 and not codes(call)
+
+
+# ---- the same key again ----------------------------------------------------------------------------------------
+def spoken_texts(call: Any) -> list[str]:
+    return [op.text for op in (*call.ops(p.RequestSpeech), *call.ops(p.AppendRule), *call.ops(p.AppendFact))]
+
+
+@pytest.mark.parametrize("waits", [False, True])                       # the first is out, or waits for its second try
+async def test_an_outdated_line_is_not_said_after_the_newer_one(waits: bool) -> None:
+    async with calling() as call:
+        await asyncio.sleep(3.0)
+        old = call.session.steer.tell("Your flight leaves from gate seven.", key="gate")
+        await asyncio.sleep(1.5)
+        if waits:
+            call.caller.starts()                                       # nothing is sent while the caller talks
+            await call.until(lambda: old.state is ReceiptState.HELD, within=20.0)
+        before = len([text for text in spoken_texts(call) if "seven" in text])
+        assert before == 1
+        new = call.session.steer.tell("Your flight leaves from gate eight.", key="gate")
+        call.caller.stops()
+        await asyncio.sleep(4.0)
+        call.voice.say("your flight leaves from gate eight")
+        await asyncio.sleep(30.0)
+        assert len([text for text in spoken_texts(call) if "seven" in text]) == before
+        assert old.state is (ReceiptState.SUPERSEDED if waits else ReceiptState.FAILED)
+        assert old.settled and not old.proven and new.state is ReceiptState.OBSERVED
+
+
+async def test_a_second_try_keeps_what_the_line_was_based_on() -> None:
+    async with calling() as call:
+        await call.caller.says("which gate")
+        await asyncio.sleep(3.0)
+        core = call.core
+        receipt = core.issue(Tell("Gate seven.", based_on=core.view().revision))
+        await call.until(lambda: receipt.state is ReceiptState.ACKED)
+        call.caller.starts()                                           # the second try has to wait
+        await call.until(lambda: receipt.state is ReceiptState.HELD, within=20.0)
+        call.caller.words("no wait forget about the gate")
+        call.caller.stops()
+        await asyncio.sleep(20.0)
+        assert receipt.settled and len([text for text in spoken_texts(call) if "Gate seven" in text]) == 1
+
+
+async def test_a_note_is_unchanged_only_if_the_first_one_arrived() -> None:
+    async with calling() as call:
+        call.caller.starts()                                           # both wait
+        first = call.session.steer.note("tier: gold", key="tier")
+        second = call.session.steer.note("tier: gold", key="tier")
+        assert first.state is ReceiptState.SUPERSEDED and second.state is ReceiptState.HELD
+        call.caller.stops()
+        call.voice.say("how can I help you today with your order please")
+        await call.until(lambda: second.state is ReceiptState.DELIVERED)
+        assert len([text for text in spoken_texts(call) if "tier: gold" in text]) == 1
+        third = call.session.steer.note("tier: gold", key="tier")
+        assert third.state is ReceiptState.DELIVERED and "unchanged" in third.why
+
+
+async def test_a_monitor_acts_in_every_utterance_of_the_caller() -> None:
+    """The voice says nothing in between, so its utterance number stays the same."""
+    seen: list[int] = []
+
+    def threat(speech: Speech) -> Note | None:
+        if "lawyer" not in speech.text:
+            return None
+        seen.append(speech.segment)
+        return Note("legal threat", key=f"threat{len(set(seen))}")
+    async with calling(monitors=[Monitor(threat, name="threat", hears="caller")]) as call:
+        for text in ("I will call my lawyer", "yes my lawyer again"):
+            await call.caller.says(text)
+            await asyncio.sleep(3.0)
+        assert len(set(seen)) == 2
+        assert len([record for record in call.session.report().receipts if "legal threat" in record.text]) == 2
+
+
+# ---- names that protect nothing --------------------------------------------------------------------------------
+async def test_a_rule_for_a_tool_that_passes_no_gate_is_refused() -> None:
+    agent = Agent(known=(("find_slot", "find"),))
+    agent.info = replace(agent.info, ungated=("shell",))
+    for options in ({"tool_rules": {"shell": ToolRule(effect="irreversible")}},
+                    {"tool_rules": {"shell": ToolRule(confirm="Shall I?")}},
+                    {"tool_rules": {"shell": ToolRule(gate=lambda call, view: Allow())}},
+                    {"tool_rules": {"shell": ToolRule()}, "profile": "strict"},
+                    {"stages": [Stage("a", tools=["shell"])]}):
+        with pytest.raises(EasyV2VError, match="shell") as failed:
+            make_call(agent=agent, **options)
+        assert failed.value.code == "EASYV2V_E108"
+    make_call(agent=agent, read_only=["shell"])
+    make_call(agent=agent, tool_rules={"find_slot": ToolRule(confirm="Shall I?")})
+
+
+async def test_names_that_cannot_be_checked_are_said_and_a_near_miss_is_reported_once() -> None:
+    class Books(Agent):
+        async def run(self, task: BrainTask, ctx: BrainContext) -> AsyncIterator[BrainEvent]:
+            for name in ("cancel_slot", "book_slot", "book_slot"):
+                await ctx.tools.admit(name, {"day": "friday"}, call_id=f"c{len(call.events)}")
+            yield Answer("done")
+    async with calling(agent=Books(), tool_rules={"bok_slot": ToolRule(confirm="Shall I?"), "cancel_slot": ToolRule()},
+                       agent_can=["book"]) as call:
+        note, = [note for note in call.session._notes if "spelling" in note]
+        assert "bok_slot, cancel_slot" in note
+        call.session.tasks.ask("book friday")
+        await asyncio.sleep(5.0)
+        problem, = [event for event in call.got(Problem) if event.code == "unknown_tool"]
+        assert "'book_slot'" in problem.message and "'bok_slot'" in problem.message
+    listed = make_call(agent=Agent(known=(("book_slot", "book"),)), read_only=["book_slot"]).session
+    assert not listed._notes and not listed._unchecked
+
+
+async def test_a_question_template_must_use_the_tools_parameters() -> None:
+    async def chat(messages: Any, tools: Any) -> Any:
+        raise NotImplementedError
+
+    def build(template: str) -> None:
+        make_call(agent=tool_loop(chat, tools=[book_slot]), tool_rules={"book_slot": ToolRule(effect="write", confirm=template)})
+    for template, says in (("Shall I book {dya}?", "{day}"), ("Shall I book {}?", "takes day"), ("Shall I book {day?", "template")):
+        with pytest.raises(EasyV2VError, match=says) as failed:
+            build(template)
+        assert failed.value.code == "EASYV2V_E107"
+    for template in ("Shall I book {day}?", "Shall I book {day!r:>10}, {{really}}?", "Shall I book it?"):
+        build(template)
+
+
+async def test_stages_and_read_only_of_a_wrong_kind() -> None:
+    known = (("find_slot", "find"), ("book_slot", "book"))
+    rules = make_call(agent=Agent(known=known), read_only=[find_slot, "book_slot"]).session._rules
+    assert {name: rule.effect for name, rule in rules.items()} == {"find_slot": "read", "book_slot": "read"}
+    for options, code in (({"stages": ["greeting"]}, "E111"), ({"stages": "greeting"}, "E111"),
+                          ({"stages": Stage("greeting")}, "E111"), ({"read_only": "find_slot"}, "E111"), ({"read_only": [3]}, "E101"),
+                          ({"idle": 30}, "E101"), ({"speaker": "alloy"}, "E101"), ({"behaviour": {"update_after_s": "soon"}}, "E101")):
+        with pytest.raises(EasyV2VError) as failed:
+            make_call(agent=Agent(known=known), **options)
+        assert failed.value.code == f"EASYV2V_{code}"
+
+
+async def test_a_briefing_loader_need_not_be_async() -> None:
+    async with calling(briefing=lambda: "Open from nine to five.") as call:
+        assert "Open from nine to five." in call.link.setup.instructions
+
+
+# ---- the report ------------------------------------------------------------------------------------------------
+async def test_the_final_report_is_built_once_and_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[str] = []
+    to_thread = asyncio.to_thread
+
+    async def watched(fn: Any, *args: Any) -> Any:
+        built.append(fn.__name__)
+        return await to_thread(fn, *args)
+    monkeypatch.setattr(asyncio, "to_thread", watched)
+    async with calling() as call:
+        waiting = asyncio.create_task(call.session.wait_closed())
+        call.voice.say("goodbye")
+        await asyncio.sleep(2.0)
+        stopped = await call.session.stop()
+        assert await waiting is stopped and await call.session.stop() is stopped
+        assert built.count("report_from") == 1
+        assert [turn.text for turn in stopped.turns] == ["goodbye"] and stopped.reason == "stopped"

@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import difflib
+import importlib.metadata
+import json
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 
 class EasyV2VError(Exception):
@@ -65,7 +71,7 @@ _REGISTRY: Mapping[str, _Entry] = {code: _Entry(*texts) for code, texts in {
              "correct the name; `easyv2v doctor app:app` lists the tools and the behaviour keys"),
     "E108": ("this policy cannot be enforced on this agent",
              "Stages, tool rules and spoken confirmation need a hook in front of each tool call. This agent has none, "
-             "or its hook cannot wait for an answer.",
+             "or its hook cannot wait for an answer, or this tool runs at its provider.",
              "use an agent whose tools can be intercepted, or remove the rule and check inside the tool"),
     "E109": ("this is itself a voice agent",
              "A realtime voice agent was given where the text agent behind the voice belongs.",
@@ -94,17 +100,19 @@ _REGISTRY: Mapping[str, _Entry] = {code: _Entry(*texts) for code, texts in {
              "pass agent=ScriptedBrain(...), or the framework's own test model: TestModel or FunctionModel in "
              "PydanticAI, a fake Model in the Agents SDK, GenericFakeChatModel in LangChain"),
     "E201": ("an API key is missing",
-             "The voice model needs its provider's key. A key of another provider never switches the model.",
+             "The voice model needs its provider's key, and the key must be usable: no space, line break or typographic "
+             "quote in it. A key of another provider never switches the model.",
              "export OPENAI_API_KEY or GEMINI_API_KEY, or pass api_key=; `easyv2v demo` needs no key"),
     "E202": ("an optional extra is missing",
              "This feature needs a package that is not part of the core installation.",
-             "install the extra, for example: uv add \"easyv2v[local]\""),
+             "install the extra, for example: uv add \"easyv2v[local]\"; in a checkout of easyv2v: uv sync --inexact --extra local"),
     "E203": ("there is no audio device",
              "The operating system reports no microphone or no speaker, as on a server or in a container.",
              "connect a device, or run the app in the browser: app.run(\"browser\")"),
     "E204": ("a non-loopback bind needs a token",
-             "Anyone who can reach the port could start calls at your cost.",
-             "pass token=, or bind to 127.0.0.1"),
+             "Anyone who can reach the port could start calls at your cost. Twilio mode needs a secret on every address, "
+             "because Twilio reaches it through a public one.",
+             "pass token=, or bind to 127.0.0.1; for Twilio pass auth_token= or token="),
     "E301": ("connecting or starting timed out",
              "The provider did not confirm the session in time.",
              "check the network and the provider's status page, then try again"),
@@ -197,6 +205,9 @@ _REGISTRY: Mapping[str, _Entry] = {code: _Entry(*texts) for code, texts in {
              "The phrase checks (stop words, yes/no, promises, claims, status questions, farewells) are off, every "
              "spoken confirmation is taken as a no, and `conveys` uses numbers and names only.",
              "use language=\"en\", or pass BridgePolicy(stop_phrases=...) and decide approvals with ToolRule.gate"),
+    "W112": ("the agent's function gets the request as text",
+             "Its first parameter is called `task` and has no annotation, so it is given a str and not the whole BrainTask.",
+             "write `task: BrainTask` to get the whole task, or `request: str` for the text"),
 }.items()}
 
 
@@ -215,6 +226,26 @@ def error(code: str, **context: Any) -> EasyV2VError:
     message, fix = context.pop("message", None), context.pop("fix", None)
     return EasyV2VError(_PREFIX + short, entry.message + _shown(context) if message is None else str(message),
                         entry.fix if fix is None else str(fix), context)
+
+
+def installed_from() -> Path | str | None:
+    """Where the running easyv2v came from: a checkout or a file on this computer, a URL, or None for a package index."""
+    try:
+        origin = json.loads(importlib.metadata.distribution("easyv2v").read_text("direct_url.json") or "{}")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    url = str(origin.get("url", ""))
+    if url.startswith("file:"):
+        return Path(url2pathname(urlsplit(url).path))
+    return ("git+" if "vcs_info" in origin else "") + url or None
+
+
+def add_extras(*extras: str) -> str:
+    """The command that adds these extras to the environment that is running."""
+    source, package = installed_from(), f"easyv2v[{','.join(extras)}]"
+    if isinstance(source, Path) and Path(sys.prefix).is_relative_to(source):               # the environment of the checkout itself
+        return f"uv sync --inexact {' '.join(f'--extra {extra}' for extra in extras)}"      # it keeps the extras you have
+    return f'uv add "{package}"' if source is None else f'uv add "{package} @ {source}"'
 
 
 def explain(code: str) -> str:

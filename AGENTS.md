@@ -42,7 +42,7 @@ A module imports, at run time, only from lower layers. A name used only in an an
 
 | Layer | Modules |
 |---|---|
-| L0 leaves | `errors`, `types`, `text`, `_clock`, `audio/*` |
+| L0 leaves | `errors`, `types`, `text`, `_clock`, `_lazy`, `audio/*` |
 | L1 contracts, in this order | `models/protocol`, `models/capabilities`, `transports/protocol`, `profiles`, `steering/directives`, `tools`, `view`, `brains/protocol`, `events`, `session/ports` |
 | L2 tables and engines | `models/table`, `models/socket` |
 | L3 components | `playback/*`, `steering/*`, `prompts/*`, `oversight`, `bridge/*`, `journal/*`: never each other, except `prompts/text` and the value types of `steering/receipts` |
@@ -62,7 +62,7 @@ A module imports, at run time, only from lower layers. A name used only in an an
 
 Every path has one owner, listed in section 11 of the specification.
 
-- **Frozen files** hold data and signatures that every package depends on: `_clock.py`, `types.py`, `events.py`,
+- **Frozen files** hold data and signatures that every package depends on: `_clock.py`, `_lazy.py`, `types.py`, `events.py`,
   `profiles.py`, `audio/formats.py`, `models/{protocol,capabilities,table}.py`, `transports/protocol.py`,
   `steering/directives.py`, `brains/protocol.py`, `session/ports.py`, `testing/{loop,vox}.py`, `probes/api.py`, every
   package `__init__.py`, `tests/conftest.py`, `tests/support/*`, `tests/contract/base.py`, `tests/foundation/*`,

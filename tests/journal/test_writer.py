@@ -16,8 +16,10 @@ import pytest
 from easyv2v.errors import EasyV2VError
 from easyv2v.events import CallerStopped, DirectiveIssued
 from easyv2v.journal import writer
+from easyv2v.journal.metrics import report_from
 from easyv2v.journal.writer import Journal, read_journal
 from easyv2v.steering.receipts import ReceiptRecord, ReceiptState
+from tests.support.build import make_action, make_task
 
 
 class Clock:
@@ -183,3 +185,117 @@ def test_reader_accepts_a_torn_end_and_refuses_other_files(tmp_path: Path) -> No
         assert caught.value.code == "EASYV2V_E601"
     with pytest.raises(EasyV2VError):
         read_journal(tmp_path / "missing.jsonl")
+
+
+class Array:
+    """Like a numpy array or a data frame: it has no truth value."""
+    def __bool__(self) -> bool:
+        raise ValueError("the truth value of an array is ambiguous")
+
+    def __str__(self) -> str:
+        return "[1 2 3]"
+
+
+class Broken:
+    def __str__(self) -> str:
+        raise RuntimeError("detached")
+
+
+def saved(value: Any) -> Any:
+    journal = Journal(None, session_id="s1", wire=False)
+    journal.write("odd", {"value": value})
+    return list(journal.records())[-1]["data"]["value"]
+
+
+def test_an_odd_value_costs_only_itself() -> None:
+    assert saved({"rows": Array(), "token": Array(), "bad": [Broken(), 2], "password": "", "secret": None}) == {
+        "rows": "[1 2 3]", "token": "[removed]", "bad": [{"unreadable": "RuntimeError"}, 2], "password": "", "secret": None}
+    journal = Journal(None, session_id="s1", wire=False)
+    task = make_task("t1", actions=(make_action(result=Array(), arguments={"rows": Array()}), make_action(result=Broken())))
+    journal.write("task_changed", {"task": task, "why": "done"})
+    journal.write("task_changed", {"task": task, "why": Broken()})
+    records = [*journal.records(), {**list(journal.records())[-1], "data": {"unreadable": "ValueError"}}]   # an older file
+    [task] = report_from(records).tasks
+    assert [action.result for action in task.actions] == ["[1 2 3]", {"unreadable": "RuntimeError"}]
+
+
+def test_credentials_are_removed_by_key_and_by_form() -> None:
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJl"
+    for key in ("token", "access_token", "refresh-token", "session_token", "id_token", "bearer_token", "aws_secret_access_key",
+                "aws_access_key_id", "secret_key", "client_secret", "passphrase", "pwd", "db_pwd", "password", "user_password",
+                "auth", "Authorization", "Proxy-Authorization", "x-api-key", "apiKey", "private_key", "Set-Cookie", "headers",
+                "credentials", "resumeToken"):
+        assert saved({key: "value"}) == {key: "[removed]"}, key
+    for key in ("max_tokens", "totalTokenCount", "tokens", "author", "secretary", "key", "authorised", "keyword", "cookies_eaten"):
+        assert saved({key: "value"}) == {key: "value"}, key
+    for text in ("sk-abcdefghijklmnop1234", "sk_live_abcdefghijklmnop", "rk_test_abcdefghijklmnop", "ghp_" + "a1" * 18,
+                 "github_pat_" + "a1" * 18, "xoxb-1234567890-abcdefghij", "AKIAIOSFODNN7EXAMPLE", "AIza" + "b2" * 16, jwt,
+                 "Basic dXNlcjpwYXNzd29yZDE="):
+        assert saved(f"refused: {text} (401)") == "refused: [removed] (401)", text
+    for text, left in (
+            ("Authorization: Basic abcd", "Authorization: Basic [removed]"), ("Authorization: abcd", "Authorization: [removed]"),
+            ("sent with Bearer abcd.", "sent with Bearer [removed]"),
+            ("cannot reach postgres://app:hunter2@db/x", "cannot reach postgres://app:[removed]@db/x"),
+            ("redis://:hunter2@cache:6379", "redis://:[removed]@cache:6379"),
+            ("https://host/v1?apikey=abcd&page=2", "https://host/v1?apikey=[removed]&page=2"),
+            ("https://host/v1?key=abcd&page=2", "https://host/v1?key=[removed]&page=2"),
+            ("api_key=abcd user=dana", "api_key=[removed] user=dana"), ("PWD = 'abcd'; X=1", "PWD = '[removed]'; X=1"),
+            ('{"password": "abcd", "id": 7}', '{"password": "[removed]", "id": 7}'), ("password: abcd", "password: [removed]")):
+        assert saved(text) == left, text
+    for text in ("I need some basic information about tokens.", "Basic understanding is enough.", "max_tokens=5",
+                 "Unexpected token: a comma", "https://host:8080/a@b", "My secretary will call.", "Risk_assessment_of_the_year"):
+        assert saved(text) == text
+
+
+def test_a_large_tool_result_is_cut() -> None:
+    def result(value: Any) -> Any:
+        journal = Journal(None, session_id="s1", wire=False)
+        journal.write("task_changed", {"task": make_task("t1", actions=(make_action(result=value),))})
+        return list(journal.records())[-1]["data"]["task"]["actions"][0]["result"]
+
+    class Rows(list[Any]):
+        read = 0
+
+        def __iter__(self) -> Any:
+            for item in super().__iter__():
+                self.read += 1
+                yield item
+
+    rows = Rows({"id": n, "text": "x" * 200} for n in range(5_000))
+    kept = result(rows)
+    assert rows.read < 30 and kept[0] == {"id": 0, "text": "x" * 200} and kept[-1] == "[... 5,000 items]"
+    assert len(json.dumps(kept)) < 6_000
+    text = result("y" * 1_000_000)
+    assert text.startswith("yyy") and text.endswith("y [... 1,000,000 characters]") and len(text) < 4_100
+    assert "[... 9,000 items]" in result({f"k{n}": n for n in range(9_000)})
+    assert result({("a", 1), ("b", 2)}) == [["a", 1], ["b", 2]]                      # an ordinary result is whole
+    assert result({"slot": 9, "at": (1, 2.5), "note": "x" * 3_000, "deep": [[None]]}) == {
+        "slot": 9, "at": [1, 2.5], "note": "x" * 3_000, "deep": [[None]]}
+    across = "z" * 3_985 + " sk-" + "abcdefghij" * 3                                   # the cut would leave a part of the key
+    assert "sk-" not in result(across)
+
+
+def test_every_session_has_its_own_file(tmp_path: Path) -> None:
+    def call(session_id: str, path: Path) -> Journal:
+        journal = Journal(path, session_id=session_id, wire=False)
+        journal.write("caller_started", {"who": session_id})
+        return journal
+
+    one = tmp_path / "calls.jsonl"
+    first, second = call("s1", one), call("s2", one)       # at the same time
+    first.close()
+    second.close()
+    third = call("s3", one)                                # and later
+    third.close()
+    assert [journal.path for journal in (first, second, third)] == [
+        one, tmp_path / "calls-s2.jsonl", tmp_path / "calls-s3.jsonl"]
+    one.unlink()
+    assert call("s5", one).path == one                     # nothing is lost there
+    for folder in (tmp_path / "calls", tmp_path):          # a directory, whether or not it exists
+        journal = call("s4", folder)
+        journal.close()
+        assert journal.path == folder / "s4.jsonl"
+    for journal, session_id in ((second, "s2"), (third, "s3")):
+        assert journal.path is not None
+        header, record = read_journal(journal.path)
+        assert record["data"] == {"who": session_id} and header["data"]["path"] == str(journal.path)

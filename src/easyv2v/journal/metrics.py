@@ -109,7 +109,7 @@ class _Span:
 class _Call:
     """One pass over the records, sorted into what the figures need."""
     def __init__(self, records: Iterable[Mapping[str, Any]]) -> None:
-        self.records = list(records)
+        self.records = [record for record in records if record["data"].keys() != {"unreadable"}]
         self.end = max((float(record["t"]) for record in self.records), default=0.0)
         self.named: dict[str, list[tuple[float, Mapping[str, Any], str | None]]] = {}
         for record in self.records:

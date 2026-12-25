@@ -205,7 +205,7 @@ class FakePlayer(Player):
         self._record("disarm_hold", owner)
         self.holds.discard(owner)
 
-    def pass_text(self, segment: int, chars: int) -> None:
+    def pass_text(self, segment: int, chars: int, *, checked: int | None = None) -> None:
         self._record("pass_text", segment, chars)
 
     def resume_at_next_dip(self) -> None:

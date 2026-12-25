@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -38,6 +37,8 @@ from easyv2v.transports.memory import PCM24, MemoryTransport
 from easyv2v.transports.protocol import CallerAudio
 from easyv2v.types import Floor, TaskStatus
 from probes.api import Probe, ProbeResult
+from probes.arms import ENOUGH, run_arms
+from probes.runner import bounds
 
 if TYPE_CHECKING:
     from easyv2v.models.socket import Connector, JsonSocket
@@ -198,23 +199,13 @@ def answered(event: TaskChanged) -> bool:
 
 # ---- many sessions, and what they add up to --------------------------------------------------------------------------
 
-def interval(hits: int, of: int) -> tuple[float, float]:
-    """The 95% Wilson interval of a rate."""
-    if not of:
-        return 0.0, 1.0
-    z, rate = 1.96, hits / of
-    middle, spread = rate + z * z / (2 * of), z * (rate * (1 - rate) / of + z * z / (4 * of * of)) ** 0.5
-    return max(0.0, (middle - spread) / (1 + z * z / of)), min(1.0, (middle + spread) / (1 + z * z / of))
-
-
 @dataclass(frozen=True, slots=True)
 class Count:
     hits: int
     of: int
 
     def __str__(self) -> str:
-        low, high = interval(self.hits, self.of)
-        return f"{self.hits}/{self.of} (95%: {low:.0%} to {high:.0%})"
+        return f"{self.hits}/{self.of}"                    # the runner adds the interval
 
     @property
     def rate(self) -> float:
@@ -222,13 +213,13 @@ class Count:
 
     def beats(self, other: Count) -> bool:
         """By a clear margin: the intervals do not overlap."""
-        return interval(self.hits, self.of)[0] > interval(other.hits, other.of)[1]
+        return bool(self.of and other.of) and bounds(self.hits, self.of)[0] > bounds(other.hits, other.of)[1]
 
 
 class Study:
-    """The samples of every arm. A dry run has one session per arm, and then every verdict is "inconclusive"."""
-    def __init__(self, dry: bool, samples: Mapping[str, Sequence[Sample]], lost: int) -> None:
-        self.samples, self.lost, self._dry = samples, lost, dry
+    """The samples of every arm. `few`: a dry run, or --sessions left an arm too small. Then every verdict is "inconclusive"."""
+    def __init__(self, few: bool, samples: Mapping[str, Sequence[Sample]], lost: int) -> None:
+        self.samples, self.lost, self._few = samples, lost, few
         self.sessions = lost + sum(map(len, samples.values()))
 
     def _values(self, key: str, arms: Sequence[str]) -> list[float | bool]:
@@ -250,7 +241,7 @@ class Study:
 
     def verdict(self, change: bool, to: object, *, unsure: bool = False) -> str:
         """`unsure`: the numbers allow neither answer."""
-        return "inconclusive" if self._dry or self.lost > self.sessions / 10 or unsure and not change else (
+        return "inconclusive" if self._few or self.lost > self.sessions / 10 or unsure and not change else (
             f"change to {to}" if change else "keep")
 
     def result(self, measured: Mapping[str, object], verdict: Mapping[str, str], *notes: str) -> ProbeResult:
@@ -259,21 +250,9 @@ class Study:
 
 
 async def study(ctx: ProbeContext, arms: Mapping[str, tuple[int, Callable[[], Awaitable[Sample]]]]) -> Study:
-    """Run every session of every arm, one after the other, in a random order that is the same every time."""
-    order = [arm for arm, (count, _) in arms.items() for _ in range(1 if ctx.dry_run else count)]
-    random.Random(8).shuffle(order)
-    samples: dict[str, list[Sample]] = {arm: [] for arm in arms}
-    lost = 0
-    for number, arm in enumerate(order, 1):
-        try:
-            sample = await arms[arm][1]()
-        except EasyV2VError as failure:
-            lost += 1
-            ctx.log(f"{number}/{len(order)} {arm}: {failure.code} {failure.message}")
-            continue
-        samples[arm].append(sample)
-        ctx.log(f"{number}/{len(order)} {arm}: " + ", ".join(f"{key}={value}" for key, value in sample.items()))
-    return Study(ctx.dry_run, samples, lost)
+    samples, _, failed = await run_arms(ctx, 8, arms)
+    few = ctx.dry_run or any(len(samples[arm]) < 0.9 * min(ENOUGH, count) for arm, (count, _) in arms.items())
+    return Study(few, samples, len(failed))
 
 
 # ---- the probes -------------------------------------------------------------------------------------------------------
@@ -660,7 +639,8 @@ PROBES: tuple[Probe, ...] = (
            {"stage change, by voice": 30, "tool-set change, by voice": 30, "text right after the update": 20}, context_update),
     _probe(3, "What does a turnComplete:false note do to a hand-off, a quiet line and running speech?",
            ("note_slot", "guide_slot", "rule_cuts_speech", "note_spoke_window_s", "transcript_tail_s"),
-           {"0.3 s before the end of speech, gated or at once": 20, "0.3 s after the end of speech, gated or at once": 20,
+           {"0.3 s before the end of speech, gated": 10, "0.3 s before the end of speech, at once": 10,
+            "0.3 s after the end of speech, gated": 10, "0.3 s after the end of speech, at once": 10,
             "into silence": 20, "during speech": 20}, notes),
     _probe(4, "Is `scheduling` on a function response accepted and honoured at low thinking, and where does it belong?",
            ("unbound_answer_slot",), {"inside the response": 10, "beside the response": 10}, scheduling),
@@ -671,8 +651,8 @@ PROBES: tuple[Probe, ...] = (
            {"long reply": 30}, untranscribed),
     _probe(7, "Does the duplex model call its tool when it is told to act?",
            ("work_from_transcript", "allow_writes", "duplex_style", "thinking_level"),
-           {"shipped style at low, three runs of 10": 30, "quiet style at low, three runs of 10": 30,
-            "shipped style at medium, three runs of 10": 30}, duplex_actions, _DUPLEX_USD),
+           {f"{arm}, run {run}": 10 for arm in ("shipped style at low", "quiet style at low", "shipped style at medium")
+            for run in (1, 2, 3)}, duplex_actions, _DUPLEX_USD),
     _probe(8, "Which end silence cuts nobody off?", ("end_silence_ms", "vad_prefix_ms", "vad_sensitivity"),
            {"500 ms": 20, "800 ms": 20, "1200 ms": 20, "800 ms, prefix 300 ms": 20, "800 ms, sensitivity LOW": 20}, end_silence),
     _probe(9, "Which way of greeting is heard?", ("greeting_via", "greeting_deadline_s", "spoken_window_s"),

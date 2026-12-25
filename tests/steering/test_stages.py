@@ -12,6 +12,7 @@ import pytest
 
 from easyv2v import _clock
 from easyv2v.errors import EasyV2VError
+from easyv2v.steering.directives import Guide
 from easyv2v.steering.receipts import Receipt
 from easyv2v.steering.stages import Exit, Stage, StageMachine, check_guidance
 from easyv2v.view import ConversationView
@@ -315,3 +316,10 @@ def test_revision_counts_every_move_and_tools_follow_it() -> None:
         assert (machine.allows("one") is None) == (name == "a") and (machine.allows("two") is None) == (name == "b")
         assert machine.allows("one", any_stage=True) is None
     assert seen == [("ab"[step % 2], step + 1) for step in range(1, 9)]
+
+
+def test_a_directive_of_a_stage_is_checked_when_the_stage_is_made() -> None:
+    wrong: Any = "stages"
+    with pytest.raises(EasyV2VError) as caught:
+        Stage("verify", enter=[Guide("Be brief.", lifetime=wrong)])
+    assert caught.value.code == "EASYV2V_E101" and "'stages'" in str(caught.value)

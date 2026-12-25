@@ -11,13 +11,13 @@ from easyv2v.models.capabilities import ModelRow
 from easyv2v.models.protocol import ModelEvent, ModelOp
 from easyv2v.profiles import BridgePolicy, Limits
 from easyv2v.session.core import Core, Shell
-from easyv2v.session.ports import Input, LinkChanged, Tick
+from easyv2v.session.ports import Input, Tick
 from easyv2v.view import Facts
 from tests.support import FakeRuntime, make_parts, make_row, make_transport_info
 
 
 class FakeLink:
-    """The LinkPort. `up` and `conn` are the test's."""
+    """What the Core uses of LinkSupervisor. `up` and `conn` are the test's."""
     def __init__(self, log: list[tuple[str, Any]]) -> None:
         self.log, self.conn, self.up = log, 1, True
         self.sent: list[ModelOp] = []
@@ -32,7 +32,6 @@ class FakeLink:
 
     def on_event(self, ev: ModelEvent, now: float) -> None: self.log.append(("Link.on_event", ev))
     def on_standby(self, conn: int, ev: ModelEvent, now: float) -> bool: return False
-    def on_link_changed(self, item: LinkChanged) -> None: self.log.append(("Link.on_link_changed", item))
     def on_timer(self, name: str, now: float) -> None: self.log.append(("Link.on_timer", name))
     def on_tick(self, now: float) -> None: self.log.append(("Link.on_tick", now))
     async def start(self) -> None: ...

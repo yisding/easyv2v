@@ -47,12 +47,14 @@ if __name__ == "__main__":
 The first argument says how to talk. `briefing=` holds facts that the voice may answer from at once. `greeting=` is what to say,
 in the model's own words. There is no agent here, so the voice can look nothing up, and its prompt tells it so.
 
-`easyv2v doctor` lists what is missing on your machine. `easyv2v init my-clinic` writes a small app with a test that passes.
+`uv run easyv2v doctor` lists what is missing on your machine. `uv run easyv2v init ../my-clinic` writes a small app with a test
+that passes, as a project of its own that uses this checkout.
 
 ## Plug in the agent you already have
 
 Pass the object as `agent=`. It keeps its own model, tools, prompt and memory. This one is an OpenAI Agents SDK agent with a
-refund tool that must not run without your approval. It needs `uv sync --extra openai-agents` and your `OPENAI_API_KEY`:
+refund tool that must not run without your approval. It needs your `OPENAI_API_KEY` and `uv sync --inexact --extra openai-agents`
+(`--inexact` keeps the extras that you installed before):
 
 ```python
 # support.py
@@ -174,8 +176,8 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
                                                                             2)
   17.7                                                                      tool   + check_identity
   18.2                                                                      first word 1.8 s
-  19.7                                                                      t2 told: heard, answer 3.3 s
-  19.7                                                                      answer   observed, steer 1.8 s
+  20.6                                                                      t2 told: heard, answer 3.3 s
+  20.6                                                                      answer   observed, steer 2.7 s
   23.0  Tomorrow morning
   23.5                                                                      task t3 running
   25.2  Actually, make it Thursday
@@ -188,8 +190,8 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
   29.4                                For Thursday I have nine thirty or
                                       eleven.
   30.2                                                                      first word 4.2 s
-  30.9                                                                      t3 told: heard, answer 4.0 s
-  30.9                                                                      answer   observed, steer 2.4 s
+  31.8                                                                      t3 told: heard, answer 4.0 s
+  31.8                                                                      answer   observed, steer 3.3 s
   32.3                                                                      guide    delivered, held 1.6 s,
                                                                             handed over; whether the model
                                                                             follows it is not known
@@ -211,22 +213,22 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
   44.3                                                                      question observed, held 3.9 s,
                                                                             steer 7.1 s
   45.9  Yes please
-  46.1                                                                      t4 question answered: yes
-  46.1                                                                      task t4 running
-  46.3                                                                      tool   + book_slot
-  46.3                                                                      stage    schedule -> wrap_up (rev
+  46.9                                                                      t4 question answered: yes
+  46.9                                                                      task t4 running
+  47.1                                                                      tool   + book_slot
+  47.1                                                                      stage    schedule -> wrap_up (rev
                                                                             3)
-  47.6                                You're booked, Thursday at nine
+  48.0                                You're booked, Thursday at nine
                                       thirty.
-  48.3                                                                      first word 1.7 s
-  48.5                                                                      t4 told: heard, answer 12.6 s
-  48.5                                                                      answer   observed, steer 2.1 s
-  51.7  Thanks, that's all
-  52.7                                Goodbye, and thanks for calling.
-  53.4                                                                      first word 0.9 s
-  56.0                                                                      guide    FAILED, handed over, but
+  48.7                                                                      first word 2.1 s
+  49.8                                                                      t4 told: heard, answer 13.0 s
+  49.8                                                                      answer   observed, steer 2.7 s
+  52.1  Thanks, that's all
+  53.1                                Goodbye, and thanks for calling.
+  53.8                                                                      first word 0.9 s
+  56.4                                                                      guide    FAILED, handed over, but
                                                                             nothing like it was heard
-  59.7                                                                      ended    stopped
+  60.1                                                                      ended    stopped
 
   what was certain                                  what we caught
   tools denied by stage   1 of 1                    hand-offs missed        1 of 5, 1 recovered
@@ -235,7 +237,7 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
   booked                  Thursday at nine thirty   claims nothing backs    0
 
   the same call under each profile          fast            balanced        strict
-  first word p50                            1.6 s           1.8 s           2.0 s
+  first word p50                            1.8 s           1.8 s           2.1 s
   agent's answer p50                        3.6 s           3.6 s           3.9 s
   playback reserve p50 (not steering)       100 ms          100 ms          100 ms
   added by steering p50                     0 ms            0 ms            260 ms

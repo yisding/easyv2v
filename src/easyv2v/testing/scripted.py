@@ -361,8 +361,7 @@ class _Link:
         self._unacked: dict[str, None] = {}
         # the caller
         self._caller: _Utterance | None = None
-        self._rest: list[int] = []                           # samples of the caller that hold no whole coded frame yet
-        self._skip, self._code = 0, -1                       # samples still to come of a decoded frame; the last word's code
+        self._decoder = vox.Decoder()                        # of what the caller says
         self._voiced_ms = float("-inf")
         self._turn_ms = float("-inf")                        # when the last caller turn ended
         self._note_ms: list[float] = []
@@ -562,33 +561,16 @@ class _Link:
                                           self._hit("drop_output_while_caller_speaks") is not None)
                 self._queue = [speech for speech in self._queue if speech.kind != "read"]
             self._voiced_ms = self.ms
-            words = self._decode(frame)
+            words = [word for word, _ in self._decoder.feed(frame, self._fmt)]
             for word in words:
                 self._caller.words.append(word)
                 self._cues.append((self.ms + _WORD_MS + _TEXT_LAG_MS, self.ms, "caller", word, None))
             self._memory.begun |= bool(words)
             self._consider_yielding(self._caller)
             return
-        self._rest, self._skip, self._code = [], 0, -1
+        self._decoder = vox.Decoder()
         if self._caller is not None and not self._setup.manual_turns and self.ms - self._voiced_ms >= self._end_ms:
             self._end_turn()
-
-    def _decode(self, frame: bytes) -> list[str]:
-        """What vox.decode() does, in steps: the words that begin in this frame, wherever the speech's own frames lie."""
-        samples = [*self._rest, *vox._samples(frame, self._fmt)]
-        step, at, found = self._fmt.rate * _STEP_MS // 1000, self._skip, list[str]()
-        while at + vox._CODED <= len(samples):
-            code = vox._read(samples, at)
-            word = None if code is None else vox.VOCABULARY.word_of(code & ~vox._TOGGLE)
-            if code is None or word is None:
-                at += 1
-                continue
-            if code != self._code:
-                found.append(word)
-            self._code = code
-            at += step
-        self._rest, self._skip = samples[at:], max(0, at - len(samples))
-        return found
 
     def _consider_yielding(self, caller: _Utterance) -> None:
         """Words that are more than "mm-hm" make the voice stop, sooner or later. Noise does not."""

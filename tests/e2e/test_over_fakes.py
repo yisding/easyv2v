@@ -283,6 +283,15 @@ async def test_bidi_quick_answer_is_the_result_of_the_call(monkeypatch: pytest.M
     assert_task(call.session, "t1", status="done", told="heard")
 
 
+async def test_bidi_words_that_come_after_their_generation_count_as_heard(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with over(FakeBidiServer(late_words=9), monkeypatch) as call:
+        await call.caller.quiet(for_s=1.0)
+        told = call.session.steer.tell("The clinic opens at nine.")
+        await call.caller.quiet(for_s=8.0)
+    assert call.heard == "The clinic opens at nine." and told.proven, told.reason
+    assert [turn.text.strip() for turn in call.session.report().turns] == ["The clinic opens at nine."]
+
+
 async def test_bidi_sibling_results_leave_in_one_message(monkeypatch: pytest.MonkeyPatch) -> None:
     @tool(effect="read")
     async def find_slots() -> str:

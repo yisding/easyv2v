@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import struct
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
+
+from easyv2v.audio.pcm import _samples
 
 if TYPE_CHECKING:
     from easyv2v.audio.formats import AudioFormat
@@ -64,21 +65,33 @@ def encode(text: str, fmt: AudioFormat, *, ms_per_word: int = 300) -> bytes:
 
 def decode(pcm: bytes, fmt: AudioFormat) -> str:
     """The words of vox speech, in order; silence and other audio are skipped. A word cut short still counts."""
-    samples = _samples(pcm, fmt)
-    step = fmt.rate * _FRAME_MS // 1000
-    words: list[str] = []
-    last, at = -1, 0
-    while at + _CODED <= len(samples):
-        code = _read(samples, at)
-        word = None if code is None else VOCABULARY.word_of(code & ~_TOGGLE)
-        if code is None or word is None:
-            at += 1
-            continue
-        if code != last:
-            words.append(word)
-        last = code
-        at += step
-    return " ".join(words)
+    return " ".join(word for word, _ in Decoder().feed(pcm, fmt))
+
+
+class Decoder:
+    """decode() for speech that comes in pieces, wherever the frames of the speech lie in them."""
+    def __init__(self) -> None:
+        self._rest: list[int] = []                 # samples that hold no whole code yet
+        self._skip = 0                             # samples still to come of a frame that has been decoded
+        self._last = -1
+
+    def feed(self, pcm: bytes, fmt: AudioFormat) -> list[tuple[str, int]]:
+        """The words that begin here, each with the number of samples from its beginning to the end of `pcm`."""
+        held = [*self._rest, *_samples(pcm, fmt)]
+        words: list[tuple[str, int]] = []
+        at = self._skip
+        while at + _CODED <= len(held):
+            code = _read(held, at)
+            word = None if code is None else VOCABULARY.word_of(code & ~_TOGGLE)
+            if code is None or word is None:
+                at += 1 if any(held[at:at + _CODED]) else _CODED
+                continue
+            if code != self._last:
+                words.append((word, len(held) - at))
+            self._last = code
+            at += fmt.rate * _FRAME_MS // 1000
+        self._rest, self._skip = held[at:], max(0, at - len(held))
+        return words
 
 
 def _read(samples: Sequence[int], at: int) -> int | None:
@@ -101,25 +114,3 @@ def _levels(fmt: AudioFormat) -> tuple[bytes, bytes]:
     if fmt.encoding == "alaw":
         return b"\x8a", b"\x0a"
     return _LEVEL.to_bytes(2, "little", signed=True), (-_LEVEL).to_bytes(2, "little", signed=True)
-
-
-def _samples(pcm: bytes, fmt: AudioFormat) -> Sequence[int]:
-    if fmt.encoding == "pcm16":
-        whole = pcm[:len(pcm) // 2 * 2]
-        return struct.unpack(f"<{len(whole) // 2}h", whole)
-    expand = _mulaw_sample if fmt.encoding == "mulaw" else _alaw_sample
-    table = [expand(byte) for byte in range(256)]
-    return [table[byte] for byte in pcm]
-
-
-def _mulaw_sample(byte: int) -> int:
-    code = ~byte & 0x7F
-    size = ((((code & 0x0F) << 3) + 0x84) << (code >> 4)) - 0x84
-    return size if byte & 0x80 else -size
-
-
-def _alaw_sample(byte: int) -> int:
-    code = (byte ^ 0x55) & 0x7F
-    exponent, mantissa = code >> 4, (code & 0x0F) << 4
-    size = mantissa + 8 if exponent == 0 else (mantissa + 0x108) << (exponent - 1)
-    return size if byte & 0x80 else -size

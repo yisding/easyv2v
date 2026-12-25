@@ -137,6 +137,22 @@ async def test_bidi_interrupted_after_all_audio_arrived() -> None:
 
 
 @virtual
+async def test_bidi_text_after_generation_complete_goes_to_the_speech_it_belongs_to() -> None:
+    """The provider says that the last fragment comes first. When it does not, what follows tells whose words it holds."""
+    spoken = [content(modelTurn=audio()), content(outputTranscription={"text": "Friday at"}), content(generationComplete=True),
+              content(outputTranscription={"text": " three is"}), content(outputTranscription={"text": " free."})]
+    before = ["busy", ("audio", G1), ("assistant", "Friday at", G1), ("complete", G1)]
+    late = ("assistant", " three is free.", G1)
+    assert shape(await reported(*spoken)) == before, "nothing is claimed while it is open"
+    assert shape(await reported(*spoken, content(turnComplete=True))) == [*before, late, "idle"]
+    assert shape(await reported(*spoken, content(interrupted=True))) == [*before, late, ("interrupted", G1)]
+    assert shape(await reported(*spoken, tool_call(("c1", "find_slots")))) == [*before, late, ("work", "c1")]
+    # the text of a second speech in the same server turn, ahead of its audio
+    assert shape(await reported(*spoken, content(modelTurn=audio()), content(generationComplete=True))) == [
+        *before, ("assistant", " three is free.", G2), ("audio", G2), ("complete", G2)]
+
+
+@virtual
 async def test_bidi_model_idle_with_and_without_interaction_status() -> None:
     turn = content(modelTurn=audio())
     for ending, expected in (
@@ -588,7 +604,7 @@ async def test_bidi_close_during_setup(code: int, error: str) -> None:
 
 @virtual
 @pytest.mark.parametrize(("failure", "error"), [
-    (SocketClosed(401, "bad key"), "E302"), (SocketClosed(404, "no such path"), "E302"), (SocketClosed(429, "slow down"), "E301"),
+    (SocketClosed(401, "bad key"), "E302"), (SocketClosed(302), "E302"), (SocketClosed(404, "no such path"), "E302"), (SocketClosed(429, "slow down"), "E301"),
     (SocketClosed(503, "busy"), "E301"), (SocketClosed(None, "no route"), "E301"), (OSError("no route"), "E301")])
 async def test_bidi_refused_upgrade(failure: Exception, error: str) -> None:
     connector = MemoryConnector(FakeBidiServer().serve, refuse=[failure])

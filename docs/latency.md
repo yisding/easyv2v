@@ -63,7 +63,7 @@ The classes, from cheap to expensive:
 | Unheard-answer re-offer | NEXT_UTTERANCE | 0 | 4 s to notice, one append, once | **on** |
 | Spoken "still working" | NEXT_UTTERANCE | 0 | after 6 s with nobody audible in an open task (d); re-offered once if not spoken; then after 20 s, doubling | **on** |
 | Waiting clip | LOCAL | 0 | our own audio after 12 s with nobody audible in an open task (d): the only certain bound on silence | when `waiting_clip=` or `speaker=` is given |
-| Spoken approval | BRAIN | 0 | question and reply: typically 5-10 s. Bounded at about 60 s (floor wait 15 s, heard check 4 s, 20 s reply window, one clarification). The task deadline is paused meanwhile | tools with `confirm=` |
+| Spoken approval | BRAIN | 0 | question and reply: typically 5-10 s. Bounded at about 60 s (floor wait 15 s, heard check 4 s, 20 s reply window, one clarification). A yes is read once the caller has been quiet for 700 ms. The task deadline is paused meanwhile | tools with `confirm=` |
 | Monitor in `hold` mode, armed | HOLD, up to 1,100 ms | **0 while disarmed** | up to `hold_ms` once per utterance while armed (c: OpenAI's guardrail sample, 0.5 s transcript + 0.61 s p95 check) | **armed just in time** |
 | Standing hold | HOLD, 1,100 ms | on **all** speech | - | strict only |
 | Untranscribed-speech guard | INTERRUPT (close the gate) or RECONNECT (rebase), by the model row | 0 | the gate stays closed until transcripts resume, 15 s at most | **report only**; the gate action is armed for two utterances after an interrupted checked reading; always on in strict |

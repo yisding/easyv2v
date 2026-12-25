@@ -41,7 +41,9 @@ if __name__ == "__main__":
 
 - With `auth_token=`, the signature of each webhook request is checked. The audio stream needs a token that works once, within 60 s.
 - Without it, pass `token="..."` and put it into the webhook address: `PUBLIC_URL/twiml?token=...`.
-- Binding to anything but this machine needs `token=` in either case (E204). Behind a proxy on the same machine you need not.
+- With neither, `run("twilio")` does not start (E204), also when it listens on this machine only: the proxy or tunnel in front of it
+  lets everybody in.
+- Binding to anything but this machine needs `token=` in either case (E204). With a proxy on the same machine, stay on 127.0.0.1.
 - At most 10 calls at a time; set `max_calls=` to change it. More are turned away. A connection that says nothing can hold a place
   for up to 10 s.
 

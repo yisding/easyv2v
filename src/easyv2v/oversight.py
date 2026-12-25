@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import itertools
 import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -17,8 +18,9 @@ from easyv2v.errors import error
 from easyv2v.events import DirectorActed, Problem, SteerDropped
 from easyv2v.session.ports import MonitorVerdict, ReviewDone
 from easyv2v.steering.directives import Correct, Directive, Guide, Note, Say, Silence, Tell, kind_of
-from easyv2v.text import normalise, stop_phrase
+from easyv2v.text import normalise, reply_to, stop_phrase
 from easyv2v.tools import Deny, ToolRefused
+from easyv2v.types import TaskStatus
 from easyv2v.view import ConversationView, bind_call, current_call, unbind_call
 
 if TYPE_CHECKING:
@@ -84,7 +86,7 @@ class StopHeard:
 class Speech:
     """What a monitor sees: one side's current utterance so far."""
     text: str                                     # everything generated in this utterance so far
-    new: str                                      # the fragment that just arrived
+    new: str                                      # what arrived since this monitor's last check
     heard: str                                    # what the caller has heard of it so far
     segment: int
     final: bool                                   # the last check of an utterance always has final=True
@@ -114,6 +116,11 @@ class Monitor:
     timeout_ms: int = 800
     on_timeout: Literal["play", "drop"] | None = None   # hold mode, transcript or check too late. None = Profile.hold_timeout
 
+    def __post_init__(self) -> None:
+        for option, known in (("hears", ("voice", "caller")), ("mode", ("observe", "hold")), ("on_timeout", (None, "play", "drop"))):
+            if (value := getattr(self, option)) not in known:      # a misspelled "hold" would only watch
+                raise error("E101", message=f"Monitor({option}={value!r}) is not known", fix=f"use one of {', '.join(map(repr, known))}")
+
 
 # ---- agent_director -------------------------------------------------------------------------------------
 _FORMS: Mapping[str, tuple[type, str]] = {
@@ -127,6 +134,7 @@ _CLOSED = "a director observes; it has no tools"
 
 class _AgentDirector:
     """Asks a text agent for one JSON action per review. Every review is a fresh thread, so none sees another's."""
+    _reviews = itertools.count(1)                  # for all of them: two may share one agent, which remembers by name
     def __init__(self, brain: Brain, brief: str, policy: DirectorPolicy) -> None:
         self.policy = policy
         self.name = f"director_{brain.info.name}"
@@ -134,7 +142,7 @@ class _AgentDirector:
         self._brief = brief.strip()
 
     async def review(self, view: ConversationView) -> Action | None:
-        name = f"{view.session_id}:director:{view.revision}.{view.stage_revision}"
+        name = f"{view.session_id}:director:{view.revision}.{view.stage_revision}.{next(self._reviews)}"
         task = BrainTask(id="review", revision=1, conversation_id=name, origin="app", request=self._request(view),
                          optional=True, allowed_tools=frozenset(), deadline_s=self.policy.timeout_s, first=False)
         thread = await self._brain.open(name)
@@ -237,6 +245,7 @@ _SLOW_S = 0.005                                    # an inline function slower t
 _TRIP_UTTERANCES = 2                               # a monitor that tripped holds for this many utterances
 _REMEMBERED = 8                                    # utterances whose checks are remembered
 _UNSENT_S = 10.0                                   # how long a guide that waits for its moment counts as in force
+_LOOK_AGAIN_S = 0.1                                # a review that is due while the caller talks: is it over? Also with settle_ms=0
 _TIMER = "oversight:"
 _RANK: Mapping[str, int] = {"director": 0, "monitor": 1, "stage": 2}     # everything else is app and tool code: 3
 _SPOKEN = (Tell, Say, Correct)
@@ -280,7 +289,8 @@ class _Watch:
     side: Literal["voice", "caller"]
     checking: tuple[Speech, int] | None = None     # the check in flight, and the caller_rev it was based on
     waiting: dict[int, tuple[Speech, int]] = field(default_factory=dict)  # segment -> its newest unchecked text
-    passed: dict[int, int] = field(default_factory=dict)                  # segment -> characters checked and let through
+    passed: dict[int, int] = field(default_factory=dict)                  # segment -> characters let through
+    checked: dict[int, int] = field(default_factory=dict)                 # segment -> as many of them as were checked
     issued: dict[int, set[tuple[str, ...]]] = field(default_factory=dict)  # segment -> what it already asked for
     armed_for: int = 0                             # utterances left in which a trip keeps it armed
     tripped_in: int | None = None
@@ -334,12 +344,18 @@ class Oversight:
         stopped: tuple[StopHeard, ...] = ()
         reported = self._stop is not None and self._stop[:2] == (speech.segment, view.revision) and (
             normalise(speech.text).startswith(self._stop[2]))
-        if not reported and stop_phrase(speech.text, self._language, self._policy.stop_phrases) != "none":
+        if (not reported and stop_phrase(speech.text, self._language, self._policy.stop_phrases) != "none"
+                and not self._agrees(speech.text, view)):
             stopped = (StopHeard(speech.text),)
             self._stop = (speech.segment, view.revision, normalise(speech.text))
         if speech.final:
             self._stop = None
         return (*stopped, *self._check_all("caller", speech, view))
+
+    def _agrees(self, text: str, view: ConversationView) -> bool:
+        """"Okay, cancel it" is no order to stop when the open question was whether to cancel something."""
+        return any(task.status is TaskStatus.ASKING and task.asking is not None
+                   and reply_to(task.asking, text, self._language, self._policy.stop_phrases) == "yes" for task in view.tasks)
 
     def on_verdict(self, monitor: str, segment: int, result: object, now: float) -> tuple[Block | Action, ...]:
         watch = self._watches.get(monitor)
@@ -369,9 +385,14 @@ class Oversight:
 
     def passed(self, speech: Speech) -> int:
         """How much of this utterance's text every hold-mode monitor has let through, for `player.pass_text`."""
-        checks = [watch.passed.get(speech.segment, 0) for watch in self._watches.values()
-                  if watch.holds and watch.watches(speech.stage)]
-        return min(checks, default=len(speech.text))
+        return min((watch.passed.get(speech.segment, 0) for watch in self._holding(speech)), default=len(speech.text))
+
+    def checked(self, speech: Speech) -> int:
+        """How much of what `passed()` counts was let through by a check that worked. The rest is unchecked audio."""
+        return min((watch.checked.get(speech.segment, 0) for watch in self._holding(speech)), default=len(speech.text))
+
+    def _holding(self, speech: Speech) -> list[_Watch]:
+        return [watch for watch in self._watches.values() if watch.holds and watch.watches(speech.stage)]
 
     def _armed(self, watch: _Watch, view: ConversationView) -> bool:
         if watch.armed_for or view.stage in self.hold_stages:
@@ -393,7 +414,9 @@ class Oversight:
             if watch.side != side or not watch.watches(speech.stage):
                 continue
             if watch.checking is not None:                        # one check at a time; the newest text waits its turn
-                watch.waiting[speech.segment] = (speech, view.revision)
+                skipped = watch.waiting.get(speech.segment)
+                new = skipped[0].new + speech.new if skipped is not None else speech.new
+                watch.waiting[speech.segment] = (replace(speech, new=new), view.revision)
             elif watch.code.waits or watch.code.demoted:
                 self._start_check(watch, speech, view.revision)
             else:
@@ -419,6 +442,7 @@ class Oversight:
                view: ConversationView) -> list[Block | Action]:
         """What one finished check means. A check that failed or came too late falls under `on_timeout`."""
         name, segment = watch.code.name, speech.segment
+        failed = isinstance(result, BaseException)
         if isinstance(result, BaseException):
             late = isinstance(result, TimeoutError)
             self._problem("monitor_timeout" if late else "monitor_failed", f"{name}: {'too late' if late else repr(result)}")
@@ -441,8 +465,9 @@ class Oversight:
         if any(isinstance(item, Block) for item in found):
             watch.armed_for, watch.tripped_in = _TRIP_UTTERANCES, segment
         else:
-            watch.passed[segment] = max(watch.passed.get(segment, 0), len(speech.text))
-        for memory in (watch.passed, watch.issued):               # only recent utterances can still be checked or played
+            for reached in (watch.passed,) if failed else (watch.passed, watch.checked):
+                reached[segment] = max(reached.get(segment, 0), len(speech.text))
+        for memory in (watch.passed, watch.checked, watch.issued):               # only recent utterances can still be checked or played
             for old in [number for number in memory if number < segment - _REMEMBERED]:
                 del memory[old]
         return found
@@ -468,9 +493,9 @@ class Oversight:
                 director.trigger = trigger
                 self._arm(name, director, now)
 
-    def _arm(self, name: str, director: _Director, now: float) -> None:
+    def _arm(self, name: str, director: _Director, now: float, *, at_least: float = 0.0) -> None:
         since = director.policy.min_interval_s - (now - director.started_at) if director.started_at is not None else 0.0
-        self._runtime.arm(f"{_TIMER}{name}", max(director.policy.settle_ms / 1000, since))
+        self._runtime.arm(f"{_TIMER}{name}", max(director.policy.settle_ms / 1000, since, at_least))
 
     def on_timer(self, name: str, view: ConversationView, now: float) -> None:
         # "oversight:<director>": start the review
@@ -481,7 +506,7 @@ class Oversight:
         if director.running:
             director.again = True
         elif self._runtime.floor().caller_talking:                # they went on: wait for the end of that, too
-            self._arm(name, director, now)
+            self._arm(name, director, now, at_least=_LOOK_AGAIN_S)
         else:
             director.running, director.again, director.started_at = True, False, now
             self._review(name, director, replace(view, trigger=cast(Any, director.trigger)), now)
@@ -642,6 +667,9 @@ def _checked(name: str, policy: DirectorPolicy) -> DirectorPolicy:
     if wrong := policy.on - known:
         raise error("E107", message=f"director {name!r}: on= names {', '.join(sorted(wrong))}, which is not a trigger",
                     fix=f"use some of {', '.join(sorted(known))}")
+    for option in ("settle_ms", "min_interval_s", "timeout_s", "max_in_force", "spoken_every_s"):
+        if not (value := getattr(policy, option)) >= 0:
+            raise error("E107", message=f"director {name!r}: {option}={value!r} is below zero", fix="use 0 or more")
     return policy
 
 
