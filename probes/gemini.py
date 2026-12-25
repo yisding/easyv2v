@@ -20,6 +20,7 @@ from easyv2v.events import (
     CallerSaid,
     ClaimUnbacked,
     Event,
+    HandoffAdopted,
     HandoffRecovered,
     LinkLost,
     Problem,
@@ -107,6 +108,13 @@ class Call:
         await self.until(lambda: self.times(kind, since, where), limit_s)
         found = self.times(kind, since, where)
         return found[0] - since if found else None
+
+    async def handed_off(self, since: float, limit_s: float) -> float | None:
+        """Seconds until the model handed work off itself, be it to a task that our own rules had just opened."""
+        def found() -> list[float]:
+            return self.times(TaskChanged, since, own_work) + self.times(HandoffAdopted, since)
+        await self.until(found, limit_s)
+        return min(found()) - since if found() else None
 
     async def spoken(self, seconds: float) -> bool:
         """Let the time pass; was there sound in it?"""
@@ -555,7 +563,7 @@ async def handoffs(ctx: ProbeContext) -> ProbeResult:
                 await call.say(line)
                 await asyncio.sleep(0.4)
             ended = await call.say(lines[-1])
-            delay = await call.first(TaskChanged, ended, 6.0, own_work)
+            delay = await call.handed_off(ended, 6.0)
             handed = ended + delay if delay is not None else None
             words = call.times(CallerPartial, handed) + call.times(CallerSaid, handed) if handed is not None else []
             return {"called": delay is not None, "delay": delay,
@@ -567,7 +575,7 @@ async def handoffs(ctx: ProbeContext) -> ProbeResult:
             asked = await call.first(TaskChanged, await call.say(ASK), 10.0, lambda event: event.task.asking or answered(event))
             await call.finished()
             ended = await call.say("Okay.")
-            delay = await call.first(TaskChanged, ended, 6.0, own_work) if asked is not None else None
+            delay = await call.handed_off(ended, 6.0) if asked is not None else None
             return {"okay": delay is not None if asked is not None else None, "okay_delay": delay}
 
     async def late() -> Sample:

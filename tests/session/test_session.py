@@ -15,26 +15,33 @@ from easyv2v.brains.protocol import Answer, BrainContext, BrainEvent, BrainInfo,
 from easyv2v.bridge.gateway import Gateway
 from easyv2v.errors import EasyV2VError
 from easyv2v.events import (
+    AssistantSaid,
     AssistantStarted,
     CallerSaid,
+    CallerStopped,
+    ClaimUnbacked,
     ConsumerLagged,
     DeadAir,
     Event,
     FactsChanged,
     HoldChanged,
+    MonitorTripped,
     Problem,
+    PromiseUnbacked,
+    ReplyTimed,
     SessionEnded,
     SessionStarted,
     StageChanged,
     StageRefused,
+    StopPhrase,
 )
 from easyv2v.models import protocol as p, table as resolution
-from easyv2v.oversight import Monitor
+from easyv2v.oversight import Block, Monitor, Speech
 from easyv2v.profiles import FAST, BridgePolicy, IdlePolicy
 from easyv2v.session import session as session_module
 from easyv2v.session.ports import Parts
 from easyv2v.session.session import Session
-from easyv2v.steering.directives import Directive, Guide, Note, Retraction, Say
+from easyv2v.steering.directives import Directive, Guide, Note, Retraction, Say, mentions
 from easyv2v.steering.receipts import Receipt, ReceiptState
 from easyv2v.steering.stages import Exit, Stage
 from easyv2v.tools import Allow, Deny, ToolRule, tool
@@ -363,6 +370,81 @@ async def test_the_floor_knows_when_the_voice_was_first_heard() -> None:
         await call.until(lambda: call.got(AssistantStarted))
         at = call.core.floor().voice_heard_at
         assert at is not None and at == pytest.approx(call.now, abs=0.03)
+
+
+async def test_words_count_from_when_they_were_played() -> None:
+    for row in ("openai/gpt-live-1.2", BIDI):
+        async with calling(row) as call:
+            receipt = call.session.steer.tell("We are open.", expect=mentions("open"))
+            await asyncio.sleep(0.2)
+            call.voice.say("we are open from nine to five on every weekday and from ten to two on most of the saturdays")
+            await call.until(lambda: receipt.proven)
+            assert call.core.parts.player.audible and len(call.played.split()) <= 5         # not when the sentence had ended
+
+
+async def test_late_text_is_no_second_claim_and_no_new_promise() -> None:
+    async with calling(BIDI, agent=Agent()) as call:
+        call.voice.transcribed = False
+        generation = call.voice.say("I've booked that for you on friday")
+        for text in (" I've booked that", " for you on friday"):
+            call.link.feed(p.Transcript("assistant", text, generation=generation))
+            await asyncio.sleep(3.0)
+        said = call.got(AssistantSaid)
+        assert said[-1].text == "I've booked that for you on friday" and len(said) == 2
+        assert len(call.got(ClaimUnbacked)) == 1
+    async with calling(BIDI, agent=Agent()) as call:
+        call.voice.transcribed = False
+        generation = call.voice.say("let me check that")
+        await asyncio.sleep(2.0)
+        await call.caller.says("nice weather today")
+        call.link.feed(p.Transcript("assistant", " let me check that", generation=generation))       # about earlier words
+        await asyncio.sleep(4.0)
+        assert not call.got(PromiseUnbacked)
+
+
+async def test_a_late_piece_belongs_to_the_utterance_that_has_ended() -> None:
+    async with calling() as call:
+        call.caller.starts()
+        await asyncio.sleep(0.6)
+        call.caller.words("please book a taxi to the bus")
+        await asyncio.sleep(0.05)
+        call.caller.stops()
+        await asyncio.sleep(0.1)
+        call.caller.words(" stop")                                     # no new sound came with it
+        await asyncio.sleep(0.3)
+        call.voice.say("of course")
+        await asyncio.sleep(1.2)
+        timed, = call.got(ReplyTimed)                                  # from the end of the sound, not from the late piece
+        onset = call.got(AssistantStarted)[0].at
+        assert timed.first_word_ms == pytest.approx((onset - (call.got(CallerStopped)[0].last_voiced_at or 0)) * 1000, abs=1)
+        assert not call.got(StopPhrase)
+        assert [event.text for event in call.got(CallerSaid)] == ["please book a taxi to the bus stop"]
+        await call.caller.says("stop")                                 # this one is an utterance of its own
+        await asyncio.sleep(0.1)
+        call.caller.words(" stop please")
+        await asyncio.sleep(1.0)
+        assert [event.text for event in call.got(StopPhrase)] == ["stop"]
+
+
+async def test_escaped_audio_is_what_was_heard_of_the_refused_words() -> None:
+    def refuse(speech: Speech) -> Block | None:
+        return Block() if "guarantee" in speech.text else None
+    for row in ("openai/gpt-live-1.2", BIDI, DUPLEX):
+        for hold in (False, True):
+            async with calling(row, profile="strict" if hold else "balanced", monitors=[Monitor(refuse, mode="hold")]) as call:
+                if row == "openai/gpt-live-1.2":
+                    call.voice.say("we are here to help and we guarantee a result every single time")
+                else:                                                  # the audio comes first, its text word by word
+                    call.voice.transcribed = False
+                    generation = call.voice.say("we are here to help and we guarantee a result every single time")
+                    for word in "we are here to help and we guarantee a result every".split():
+                        await asyncio.sleep(0.3)
+                        call.link.feed(p.Transcript("assistant", f" {word}", generation=generation))
+                await call.until(lambda: call.got(MonitorTripped))
+                await asyncio.sleep(1.0)
+                escaped = call.got(MonitorTripped)[0].escaped_ms
+                assert (escaped > 0) == ("guarantee" in call.played), (row, hold, call.played)
+                assert escaped < 1000
 
 
 async def test_a_silent_answer_ends_the_wait_for_an_acknowledgement() -> None:

@@ -44,6 +44,7 @@ _MODEL_QUIET_S = 0.05                              # an ack alone is not a resum
 _TELL_ACK_S = 1.0                                  # a clip's gate waits this long for the ack of "the caller has heard this"
 _GUARDED_UTTERANCES = 2                            # after an interrupted verbatim reading
 _GUARD_STEP_S, _GUARD_MAX_S = 2.0, 15.0
+_VOICED_S = 0.06                                   # the caller still speaks: the last frame with speech is at most this old
 _EPS = 1e-9
 
 
@@ -309,12 +310,12 @@ class SpeechControl:
     def _not_heard(self, segment: int, heard: Heard, *, always: bool = False) -> None:
         """Tell the model, once, where the caller stopped hearing it. A truncating model knows already."""
         caps = self._core.parts.row.capabilities
-        if segment <= self._noted or caps.append_fact.strength is Strength.UNSUPPORTED or caps.cancel_generation.strength is not Strength.UNSUPPORTED:
+        if segment <= self._noted or not heard.text.strip() or caps.append_fact.strength is Strength.UNSUPPORTED or caps.cancel_generation.strength is not Strength.UNSUPPORTED:
             return
         lost = heard.unheard.split()
         if (always and lost) or (len(lost) >= _LOST_WORDS and heard.confidence is not Confidence.LOW):
             self._noted = segment
-            self._core.issue(HeardNote(wrap.not_heard(self._core.tag, heard.text), key="not_heard", lifetime="once",
+            self._core.issue(HeardNote(wrap.not_heard(self._core.tag, heard.text.strip()), key="not_heard", lifetime="once",
                                        source="runtime"))
 
     def _reading_interrupted(self, cut: Cut) -> None:
@@ -443,8 +444,8 @@ class SpeechControl:
         core.disarm("speech:stuck")
         directive: Directive = correction.receipt.directive
         rules = core.parts.row.capabilities.append_rule.strength is not Strength.UNSUPPORTED
-        if closed is not None and closed.heard and not rules and isinstance(directive, Correct):
-            directive = replace(directive, text=f'The caller heard only: "{closed.heard}". {directive.text}')
+        if closed is not None and closed.heard.strip() and not rules and isinstance(directive, Correct):
+            directive = replace(directive, text=wrap.correction(core.tag, closed.heard.strip(), directive.text))
         core.offer(correction.receipt, now, directive)
 
     def _watch_correction(self, now: float) -> None:
@@ -551,7 +552,7 @@ class SpeechControl:
         core.emit(ClipPlayed(clip_id=run.clip.id, fraction=min(1.0, core.parts.player.ledger.clip_heard(run.clip.id)),
                              confirmed=False, cause=run.receipt.id))
         core.parts.receipts.close(run.receipt.id, ReceiptState.CANCELLED, why, now)
-        if core.parts.row.capabilities.append_fact.strength is not Strength.UNSUPPORTED:
+        if cut.heard.text and core.parts.row.capabilities.append_fact.strength is not Strength.UNSUPPORTED:
             core.issue(HeardNote(wrap.not_heard(core.tag, cut.heard.text), key="not_heard", lifetime="once", source="runtime"))
         return cut.heard.text
 
@@ -606,9 +607,11 @@ class SpeechControl:
         alarm_s: float = row.behaviour.untranscribed_alarm_s.value
         ms = player.untranscribed_ms()
         if row.capabilities.output_timing is OutputTiming.BURST:     # its audio runs far ahead of its transcript
-            since = max(self._text_at, core.utterances[segment].played_at or now)
-            stuck = ms > 0 and player.audible and now - since >= alarm_s
-            if not stuck and not (self._ended_generation >= segment and ms > alarm_s * 1000):
+            utterance = core.utterances[segment]
+            still = now - max(self._text_at, utterance.played_at or now) >= alarm_s
+            silent = not utterance.pieces and self._text_at < utterance.began      # else it waits behind older speech
+            ended = self._ended_generation >= segment and ms > alarm_s * 1000 and (still or silent)
+            if not ended and not (still and ms > 0 and player.audible):
                 return
         elif ms <= alarm_s * 1000:
             return
@@ -662,6 +665,10 @@ class SpeechControl:
             self._synthesised(receipt_id, now)
         elif kind == "barge" and self._barge is not None:
             waits_for_server = self._mode == "flush_on_server" and not self.playing_clip
+            voiced = self._core.last_voiced()
+            if self._caller_on and not waits_for_server and voiced is not None and now - voiced > _VOICED_S:
+                self._core.arm("speech:barge", _VOICED_S)            # quiet again: the detector takes longer to say so
+                return
             self._dismiss() if waits_for_server or not self._caller_on else self._commit(now)
         elif kind in ("yield", "noise"):
             self._resume_speech(noise=kind == "noise")

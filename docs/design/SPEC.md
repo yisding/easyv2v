@@ -181,7 +181,7 @@ When the agent calls `issue_refund`, your function decides, and only that action
 
 ```python
 from pydantic_ai import Agent
-from easyv2v import Allow, ConversationView, Deny, ToolCall, ToolRule, VoiceApp
+from easyv2v import AskCaller, ConversationView, Deny, ToolCall, ToolRule, VoiceApp
 
 booking = Agent(MY_MODEL, instructions="Manage bookings.")
 
@@ -189,9 +189,10 @@ booking = Agent(MY_MODEL, instructions="Manage bookings.")
 async def cancel_booking(booking_id: str) -> str:
     return await db.cancel(booking_id)
 
-def owns_booking(call: ToolCall, view: ConversationView) -> Allow | Deny:
-    mine = call.arguments["booking_id"] in view.facts.get("bookings", ())
-    return Allow() if mine else Deny("That booking belongs to someone else.")
+def owns_booking(call: ToolCall, view: ConversationView) -> AskCaller | Deny:
+    booking = call.arguments["booking_id"]
+    mine = booking in view.facts.get("bookings", ())
+    return AskCaller(f"Shall I cancel booking {booking}?") if mine else Deny("That booking belongs to someone else.")
 
 VoiceApp("You are a hotel concierge.", agent=booking,
          tool_rules={"cancel_booking": ToolRule(gate=owns_booking)}).run("local")
@@ -536,7 +537,7 @@ Measured in every session, all from audio the caller **heard** (the playback led
 | Clock | From | To | Budget to test against |
 |---|---|---|---|
 | **first word** (response latency) | the caller's last voiced frame, at the moment it reached our server. Uplink transit is not included, because we cannot see it; `Caller(network_ms=)` models it in tests | first voiced frame of the reply *played*. May be only "let me check" | p50 at or under 2 s |
-| **answer** | same start | first played audio of the line that carries a finished task's answer | at or under 6 s with a quick tool |
+| **answer** | same start | first played audio of the line that carries a finished task's answer; where that line was already under way ("Let me check that. Friday is free."), the first words after the answer had left | at or under 6 s with a quick tool |
 | **answer done** | same start | last played audio of that line | reported |
 | **steer latency** | directive issued | first *compliant* audio played, or the moment of enforcement. Exists only when a check passed or our own code did it. Each sample carries a confidence: `low` where the position of the matched words had to be interpolated (models without transcript times) | reported per verb |
 | **opportunity** | directive issued | first played audio of the first utterance that began after placement. **Not** compliance | reported |
@@ -1879,9 +1880,9 @@ Player rules:
 - **Formats.** Model audio is converted to the transport format by the player's own `Resampler` as frames are queued; the ledger counts transport samples.
 - **Reserve.** `REALTIME` output starts each segment with `reserve_ms` of pre-roll, plus `reserve_step_ms` after each underrun up to `reserve_max_ms`; a clean minute takes one step back. Silence between segments is not queued, so clock drift cannot build up as delay. `AHEAD` output is played on its own timeline (anchor + stream position), so duplex pauses keep their length; if late, it catches up by trimming silence only. `BURST` output plays as soon as it arrives.
 - **Ducking** is a 20 ms gain ramp applied when a frame is written. It is heard one lead later.
-- **Hold delay line.** For a frame at segment position `p`: `release(p) = min(time the monitors passed text covering p, arrival(p) + hold_ms)`. The added delay is paid once at the onset and then stays constant, so speech is not chopped. Armed only at an onset (speech already playing is never delayed; the monitor observes it and the journal records the exposure). Disarmed at the first silence of at least `hold_ms`: the delay is trimmed out of that silence and later turns are at native latency.
+- **Hold delay line.** For a frame at segment position `p`: `release(p) = min(time the monitors passed text covering p, arrival(p) + hold_ms)`. The added delay is paid once at the onset and then stays constant, so speech is not chopped. On BURST and AHEAD rows the text comes at the pace of speech, so later frames would wait again: there a held frame is always released at `arrival(p) + hold_ms`, and the full delay is paid once. Armed only at an onset (speech already playing is never delayed; the monitor observes it and the journal records the exposure). Disarmed at the first silence of at least `hold_ms`: the delay is trimmed out of that silence and later turns are at native latency.
 - **Hold timeout.** A voiced frame whose covering transcript has not been passed by `arrival + hold_ms` (the transcript is late, or there is none) is released unchecked when `hold_timeout="play"` and counted in `released_unchecked_ms`. With `"drop"` the player takes a CLOSED claim `hold:timeout` until the next onset, at most 3 s, and counts `dropped_unchecked_ms`. Either way it is reported.
-- **Clips.** `play_clip` cuts audible model audio first, takes an EXCLUSIVE claim with deadline `clip length + 5 s`, converts the clip to the transport format once, writes its last frame with a mark, and counts progress with `ledger.clip_written`. `clip_done` is reported only when `ledger.clip_confirmed`: a `Played` with `confirmed=True` at or past the clip's last sample. Interpolated positions show progress and prove nothing. If the claim's deadline comes first (a stalled buffer, a caller who is gone), the player stops the clip and reports `clip_stalled`.
+- **Clips.** `play_clip` cuts audible model audio first, takes an EXCLUSIVE claim with deadline `clip length + 5 s`, converts the clip to the transport format once, writes its last frame with a mark, and counts progress with `ledger.clip_written`. `clip_done` is reported only when `ledger.clip_confirmed`: a `Played` with `confirmed=True` at or past the clip's last sample, in this playing of it: an earlier playing of the same clip proves nothing. Interpolated positions show progress and prove nothing. If the claim's deadline comes first (a stalled buffer, a caller who is gone), the player stops the clip and reports `clip_stalled`.
 - `tick()` also calls `gate.expire(now)`.
 
 **Echo profiles** decide whether the caller can interrupt by voice (table above). Transcripts are the provider's report of what the caller said; they are labelled so and never treated as exact for names or digits.
@@ -2042,7 +2043,7 @@ Two stricter and looser relatives are used by built-in lines. **`carries(values)
 **Evidence windows.** What counts as "after placement" depends on what the row can tell us:
 
 - With `transcript_times`: transcript **pieces** whose `start_ms` is at or after the placement's `end_ms`, in any segment. This matters for the fast path: a bound answer is deliberately sent while the voice is still saying "let me check", and the model may run straight on into the answer without a pause. Counting whole utterances would miss it, end the receipt `FAILED` and make the caller hear the answer twice.
-- Without times: only assistant utterances that **start** after placement (the socket write time), with confidence lowered to `medium`.
+- Without times: only assistant utterances that **start** after placement (the socket write time), with confidence lowered to `medium`. An utterance that was under way at the placement counts only with the text that arrived after it, at LOW confidence, and never as a missed opportunity. It counts for nothing in a check that any speech satisfies, or in a `must_not` check.
 
 Placement is the ack's `end_ms` where the channel acks. For a receipt lowered to several ops (`FACT_THEN_RULE`), it is the **last** op's ack. Interjections under 700 ms that overlap the caller do not consume the window. The window stays open `transcript_tail_s` (1.5 s) after the utterance, because transcripts arrive late. If the same check also matched just *before* the directive, the evidence is flagged `already_true`.
 
@@ -3089,6 +3090,7 @@ REVISED: str
 # rendered by the session (session/speech.py, session/call.py)
 STOP_ORDER: str                                                   # constant: contains no heard text
 def stop_order(tag: str) -> str: ...
+def correction(tag: str, heard: str, text: str) -> str: ...       # step 5 of `correct` where the fix also says what was heard
 def not_heard(tag: str, heard: str) -> str: ...
 def clip_heard(tag: str, text: str, spoke: bool) -> str: ...
 def idle(tag: str, prompt: str) -> str: ...
@@ -4002,14 +4004,14 @@ The commit guard (5.7) uses none of them: it reads `caller_quiet_s` directly, so
 **Rules across kinds**, the same for every model (their numbers come from the row). Rules 1, 7 and 8 take precedence over rules 3 and 4.
 
 1. **Protect the acknowledgement.** While `ack_owed`, only the bound answer whose `work_id` equals `ack_owed_for` may leave, or a `GUIDE`/`STAGE` that has reached its cap. On GPT-Live any `thinking` or `commentary` append cancels *every* pending automatic acknowledgement, so a harmless note sent just after a hand-off would remove "let me check" and leave dead air.
-2. **One prompt to speak at a time.** While `speech_owed`, nothing that could cause or cut speech leaves: `TELL`, `STATUS`, `QUESTION`, unbound `ANSWER`, `GREETING`, a checked or guaranteed `SAY`, `GUIDE`, `STAGE`.
+2. **One prompt to speak at a time.** While `speech_owed`, nothing that could cause or cut speech leaves: `TELL`, `STATUS`, `QUESTION`, unbound `ANSWER`, `GREETING`, a checked or guaranteed `SAY`, `GUIDE`, `STAGE`. The runtime's own waiting clip is exempt: it is the only certain bound on silence.
 3. **Ride-along.** This applies only to notes waiting in a `hold_in` floor (a quiet GPT-Live line). When something else leaves for the model, and the floor is not CALLER or UNDECIDED, and no acknowledgement is owed, those notes leave first in the same step as one coalesced append. This is how a note held on a quiet line reaches the model: with the next thing that is going there anyway. It never overrides rule 1: a bound answer released while an acknowledgement is owed takes no notes with it.
-4. **Order within one step:** coalesced notes; then one merged rule append (the `STAGE` note first, then guides); then at most one speech item, by priority `QUESTION`, `ANSWER`, `TELL`, `GREETING`, `STATUS`. Within a kind, first in first out, except that a newer key replaces an older one in place. Call order across kinds is **not** kept; if it matters, await the first receipt.
+4. **Order within one step:** coalesced notes; then one merged rule append (the `STAGE` note first, then guides); then at most one speech item, by priority `QUESTION`, `ANSWER`, `TELL`, `GREETING`, `STATUS`. The fix of a `correct` leaves after the notes. Within a kind, first in first out, except that a newer key replaces an older one in place. Call order across kinds is **not** kept; if it matters, await the first receipt.
 5. **Coalescing and size.** Notes merge into one append of at most 400 estimated tokens and split at sentence boundaries beyond that. Guides merge into one append of at most 400 tokens; a single rule is never split. Three small changes cause one possible disturbance.
 6. **A forced send is visible**: `forced` on the receipt, `forced_sends` in the report.
 7. **Nothing is asked to speak into a closed gate.** While `gate` is not `open`, nothing that asks the model to speak leaves (`TELL`, `STATUS`, `QUESTION`, `ANSWER` bound or unbound, `GREETING`, checked `SAY`), except the step that belongs to the sequence owning the claim (the fix of a `correct`). Otherwise the model would speak behind the gate, the receipt would end `CUT_OFF`, and the single re-offer would be spent on a certain miss.
-8. **Fresh caller words hold an answer.** An answer whose task has seen non-backchannel caller words since its run started (`delivery.fresh_words`) waits until those words are resolved: the turn commits (a hand-off for them revises the task, or the voice replies) or the caller has settled. The 5 s cap of the slot still applies, and the task revision is checked again in the release step. Without this, a caller who says "actually, make it Friday" would at once hear the Thursday answer, because the revision that makes it stale has not happened yet.
-9. **Unordered wires.** On a row with `text_order == "unordered"` (Bidi), separate wire messages can overtake each other. So a release that carries notes and a speech item becomes **one** message (`RequestSpeech.context`), and after a `ReplaceInstructions` speech items wait for the next `ModelIdle(True)` or `speech_after_replace_s` (1 s), so a request is not answered under the old instructions.
+8. **Fresh caller words hold an answer.** An answer whose task has seen non-backchannel caller words since its run started (`delivery.fresh_words`) waits until those words are resolved: the turn commits (a hand-off for them revises the task, or the voice replies) or the caller has settled. Where the caller's transcript comes late, the words are not known yet when the answer is ready; so an answer also waits while the caller is talking. The onset of the voice alone does not resolve the words; the end of what it says without a hand-off does. The 5 s cap of the slot still applies, and the task revision is checked again in the release step. Without this, a caller who says "actually, make it Friday" would at once hear the Thursday answer, because the revision that makes it stale has not happened yet.
+9. **Unordered wires.** On a row with `text_order == "unordered"` (Bidi), separate wire messages can overtake each other. So a release that carries notes and a speech item (the fix of a `correct` too) becomes **one** message (`RequestSpeech.context`), and after a `ReplaceInstructions` speech items wait for the next `ModelIdle(True)` or `speech_after_replace_s` (1 s), so a request is not answered under the old instructions.
 
 Why each default slot on gpt-live-1.2 is what it is:
 
@@ -4137,7 +4139,7 @@ stalled    the claim's deadline arrives with no confirmed report (a stalled buff
 | Output timing | The alarm fires when |
 |---|---|
 | REALTIME, AHEAD | `ledger.untranscribed_ms(segment)` of *received* audio exceeds `untranscribed_alarm_s` |
-| BURST | a generation has ended with untranscribed voiced audio above the threshold, or its transcript has not grown for `untranscribed_alarm_s` of wall time while that generation is *playing* |
+| BURST | the transcript has not grown for `untranscribed_alarm_s` of wall time while untranscribed audio is *playing* or a generation has ended with more than the threshold untranscribed; or a generation has ended with voiced audio above the threshold and no text at all, unless it waits behind older speech whose text still comes |
 
 When it fires: `SpeechUntranscribed`, `verifier.gap("untranscribed")` (open evidence windows end `INCONCLUSIVE`), then by `Profile.on_untranscribed`:
 
@@ -4311,7 +4313,7 @@ CLOSED    yes -> admission steps 1, 2 and 4 are checked again -> the tool runs
 - **A fast yes counts.** The transcript of the question lags its audio, so a caller who says "yes" right after hearing it does so before the receipt reads `OBSERVED`. Because the utterance is buffered and judged against the time the question was *played*, that yes approves. Without the buffer it would fall through to the bridge as new speech and close the question as superseded.
 - **The values must be heard.** The question is paraphrased by the voice model. "Refund on order 42?" does not ask about 4,999 cents, so the check requires every substituted argument value (numbers normalised to digits, names as written). Values that need formatting ("49 dollars 99") come from a `confirm` function, or the question is a `Clip`. Worst-case duration: floor wait 15 s, heard check 4 s, one re-ask, a 20 s reply window, one clarification: about 60 s; typically 5-10 s.
 - **Only the caller can answer.** Assistant speech is never read as a reply, and a `confirmed=true` argument is ignored. One model was seen asking "shall I?" and answering "yes, please" itself.
-- **The reply is not a new task.** "Yes" often makes the voice hand off again. While a question is open, a hand-off whose only new words are the reply is adopted by the asking task.
+- **The reply is not a new task.** "Yes" often makes the voice hand off again. While a question is open, a hand-off whose only new words are the reply is adopted by the asking task. The same holds after the question has closed, while the caller has said nothing new, and for late transcript text of the same turn that adds nothing.
 - **A changed mind counts.** "Yes, but make it Friday" is unclear for the question; rule 4 of 6.7 revises the task, which closes the question as `superseded`.
 - With `echo="open"` the microphone cannot be trusted during playback, so the reply must start after playback ends.
 - The yes/no tables are per language. With no table for the session's `language` every reply is unclear, so every request is denied: safe, and warned once at startup (W106 names the tools).
@@ -4331,7 +4333,7 @@ The client holds the `DesiredState`: persona, briefing, stage, shared facts, dir
 
 A **switch point** needs the voice and caller quiet for 300 ms, the model idle where it reports that, no exclusive claim, no open question and nothing owed.
 
-**While B is being prepared it is not the session.** Until it is installed: its `AudioOut` is counted FENCED and never played; a `WorkCall` from it is closed at once with `NOTHING_ASKED`; it is fed silence. Its seed is a snapshot, so the supervisor records the number of heard turns it contained and, at the switch (and likewise after a Bidi handle resume), sends **one `AppendFact` with the turns heard since**. The supervisor keeps the **last non-None** resume token: `ResumeToken(None)` only means "this is not a safe moment to roll over" and never erases the stored handle.
+**While B is being prepared it is not the session.** Until it is installed: its `AudioOut` is counted FENCED and never played; a `WorkCall` from it is closed at once with `NOTHING_ASKED`; it is fed silence. Its seed is a snapshot, so the supervisor records the number of heard turns it contained and, at the switch (and likewise after a Bidi handle resume), issues **one note with the turns heard since**. It follows the rules of 6.4: on GPT-Live it leaves with the next activity, and on rows that do not hold notes on a quiet line at once. The supervisor keeps the **last non-None** resume token: `ResumeToken(None)` only means "this is not a safe moment to roll over" and never erases the stored handle.
 
 **A close caused by one of our own messages** (Bidi 1007 after setup) arrives as `Disconnected(retry="now", last_op_id=...)`. The supervisor closes that op's receipt as `REFUSED`, reconnects once, and does not resend it.
 
@@ -5146,55 +5148,111 @@ After the probes, one calibration run matters most: agreement between `OBSERVED`
 | `easyv2v replay FILE [--steer \| --tasks \| --wire] [--json]` | Timeline, latency table, steer report and task ledger from a journal. Never runs a tool, never opens a socket |
 | `easyv2v docs [--json]` | The route table; the source of `llms.txt` |
 
-**The demo** runs an extended clinic app (a plain-callable agent, stages, a monitor, a clip, a confirmation) through the real engine against the scripted gpt-live-1.2 row with its reported quirks on. It includes a missed hand-off, a correction mid-task, a spoken approval, a monitor trip, a guide that had to wait, and one directive the model disobeys, because those are the point of the product. Its latencies come from the script's own delays and are labelled simulated. Caller lines are stamped at their end. Target output:
+**The demo** runs an extended clinic app (a plain-callable agent, stages, a monitor, a clip, a confirmation) through the real engine against the scripted gpt-live-1.2 row with its reported quirks on. It includes a missed hand-off, a correction mid-task, a spoken approval, a monitor trip, a guide that had to wait, and one directive the model disobeys, because those are the point of the product. Its latencies come from the script's own delays and are labelled simulated. Caller lines are stamped at their end. Output (every line comes from the call's journal):
 
 ```text
 $ easyv2v demo
 easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual clock. Latencies are the script's, not a model's.
 
-  time   caller                         voice                                   runtime
-  00.0                                  [clip] This call is recorded.           say      enforced (device, confirmed)
-  02.9                                  Bright Dental, how can I help?          greeting observed
-  08.1   Just book me tomorrow at two
-  09.6                                  Let me look into that.                  first word 1.5 s
-  09.8                                                                          tool   x book_slot denied: stage verify
-  11.4                                  First, your name and date of birth?     t1 told: heard, answer 3.3 s
-  17.9   Dana Reyes, 4th of May 1988
-  19.0                                                                          stage    verify -> schedule (rev 2)
-  24.6   Tomorrow morning                                                       task t3 running
-  26.3   Actually, make it Thursday                                             task t3 revised (rev 2): restarted
-  29.9                                  I have nine thirty or eleven.           t3 told: heard, answer 3.6 s
-  32.3                                                                          guide    held 2.4 s (voice speaking), sent
-  34.2   Nine thirty. Is whitening guaranteed?
-  35.7                                  I'll book that. And yes, we guarant--   monitor  ! tripped, 0.9 s escaped, silenced
-  37.3                                  To correct that: results vary.          correct  observed, steer 1.6 s (now: cut 2 words)
-  39.7                                                                          recovery ! "I'll book that" with no hand-off -> task t4
-  41.3                                  Shall I book Thursday at nine thirty?   t4 asking the caller (values heard: Thursday, 9:30)
-  44.6   Yes please                                                             approval granted; tool + book_slot
-  46.7                                  You're booked, Thursday nine thirty.    t4 told: heard
-  49.5                                  (carries on as before)                  guide    FAILED: acked, not followed
+  time  caller                        voice                                 runtime
+  00.0                                [clip] This call is recorded.
+  00.0                                                                      stage    (start) -> verify (rev 1)
+  01.2                                                                      say      enforced, steer 1.2 s
+  02.4                                Bright Dental, how can I help?
+  03.3                                                                      greeting observed, held 1.5 s,
+                                                                            steer 3.3 s
+  06.9  Just book me tomorrow at two
+  07.4                                                                      task t1 running
+  08.7                                Let me look into that. First, your
+                                      name and date of birth?
+  09.0                                                                      tool   x book_slot denied: stage
+  09.5                                                                      first word 1.8 s
+  12.3                                                                      t1 told: heard, answer 3.1 s
+  12.3                                                                      answer   observed, steer 3.1 s
+  15.6  Dana Reyes, 4th of May 1988
+  16.1                                                                      task t2 running
+  17.4                                Let me check that. Thank you, Dana.
+                                      Which day suits you?
+  17.7                                                                      stage    verify -> schedule (rev
+                                                                            2)
+  17.7                                                                      tool   + check_identity
+  18.2                                                                      first word 1.8 s
+  19.7                                                                      t2 told: heard, answer 3.3 s
+  19.7                                                                      answer   observed, steer 1.8 s
+  23.0  Tomorrow morning
+  23.5                                                                      task t3 running
+  25.2  Actually, make it Thursday
+  25.6                                                                      task t3 revised (rev 2): settling
+  25.6                                                                      tool   ! find_slots failed or was
+                                                                            stopped
+  25.7                                                                      task t3 running
+  28.5                                                                      tool   + find_slots
+  29.3                                                                      silence  3.9 s, waiting on agent
+  29.4                                For Thursday I have nine thirty or
+                                      eleven.
+  30.2                                                                      first word 4.2 s
+  30.9                                                                      t3 told: heard, answer 4.0 s
+  30.9                                                                      answer   observed, steer 2.4 s
+  32.3                                                                      guide    delivered, held 1.6 s,
+                                                                            handed over; whether the model
+                                                                            follows it is not known
+  34.7  Nine thirty. Is whitening
+        guaranteed?
+  35.6                                                                      task t4 running
+  35.6                                                                      recovery ! no hand-off (reply) ->
+                                                                            task t4
+  35.7                                I'll book that. And yes, we--
+  36.4                                                                      first word 0.9 s
+  37.2                                                                      task t4 asking: Shall I book
+                                                                            Thursday at nine thirty?
+  37.6                                                                      monitor  ! no_guarantees tripped,
+                                                                            0.1 s escaped
+  39.0                                Whitening results vary from person to
+                                      person.
+  39.6                                                                      correct  observed, steer 2.0 s
+  42.2                                Shall I book Thursday at nine thirty?
+  44.3                                                                      question observed, held 3.9 s,
+                                                                            steer 7.1 s
+  45.9  Yes please
+  46.1                                                                      t4 question answered: yes
+  46.1                                                                      task t4 running
+  46.3                                                                      tool   + book_slot
+  46.3                                                                      stage    schedule -> wrap_up (rev
+                                                                            3)
+  47.6                                You're booked, Thursday at nine
+                                      thirty.
+  48.3                                                                      first word 1.7 s
+  48.5                                                                      t4 told: heard, answer 12.6 s
+  48.5                                                                      answer   observed, steer 2.1 s
+  51.7  Thanks, that's all
+  52.7                                Goodbye, and thanks for calling.
+  53.4                                                                      first word 0.9 s
+  56.0                                                                      guide    FAILED, handed over, but
+                                                                            nothing like it was heard
+  59.7                                                                      ended    stopped
 
-  what was certain                                    what we caught
-  tools denied by stage    1 of 1                     hand-offs missed   1 of 4, recovered
-  writes without a yes     0                          stale work dropped 1
-  notice heard             in full                    unheard answers    0
+  what was certain                                  what we caught
+  tools denied by stage   1 of 1                    hand-offs missed        1 of 5, 1 recovered
+  writes without a yes    0                         stale work dropped      1
+  notice heard            in full                   unheard answers         0
+  booked                  Thursday at nine thirty   claims nothing backs    0
 
-  the same call under each profile          fast        balanced    strict
-  first word p50                            1.5 s       1.5 s       2.6 s
-  agent's answer p50                        3.1 s       3.3 s       4.4 s
-  added by steering on ordinary turns       0 ms        0 ms        1,100 ms
-  heard of the banned sentence              0.9 s       0.9 s       0.0 s
-  hand-offs recovered                       1 of 1      1 of 1      1 of 1
-  cut-ins                                   0           0           0
-  longest silence (unexplained)             3.1 s       3.1 s       3.1 s
-  (reserve 100 ms reported separately. fast is shorter only by the hand-off settle on this model.)
+  the same call under each profile          fast            balanced        strict
+  first word p50                            1.6 s           1.8 s           2.0 s
+  agent's answer p50                        3.6 s           3.6 s           3.9 s
+  playback reserve p50 (not steering)       100 ms          100 ms          100 ms
+  added by steering p50                     0 ms            0 ms            260 ms
+  heard of the banned promise               1 of 7 words    1 of 7 words    0 of 7 words
+  hand-offs recovered                       1 of 1          1 of 1          1 of 1
+  cut-ins                                   0               0               0
+  longest silence (unexplained)             4.2 s (4.2 s)   4.2 s (4.2 s)   4.4 s (4.4 s)
 
   journal  .easyv2v/sessions/demo.jsonl     easyv2v replay .easyv2v/sessions/demo.jsonl
-  next     easyv2v demo --disobey     the same call when the voice ignores every instruction
-           easyv2v demo --bare        the same call with recovery, revisions and gates off
+  next     easyv2v demo --disobey    the same call when the voice ignores every instruction
+           easyv2v demo --bare       the same call with recovery, revisions and gates off
 ```
 
-`--disobey` and `--bare` are the pitch. In the first the voice ignores all guidance and claims a booking it did not make: tools are still denied, the clip is still exact, and receipts read `failed` instead of pretending. In the second the same voice books tomorrow at two, says it is done, and forgets the nine thirty. The three-profile table teaches the tradeoff better than prose: `strict` buys "nothing of the banned sentence was heard" for 1.1 s on every utterance, and `fast` moves little. `--profile fast` prints the sentence "fast changes the hand-off settle and, on Gemini, the end-of-speech silence; real speed comes from shape (3.4)".
+`--disobey` and `--bare` are the pitch. In the first the voice ignores all guidance and claims a booking it did not make: tools are still denied, the clip is still exact, and receipts read `failed` instead of pretending. In the second the same voice books tomorrow at two, says it is done, and forgets the nine thirty. The three-profile table teaches the tradeoff better than prose: `strict` buys "nothing of the banned promise was heard" for up to 1.1 s on every utterance (0.26 s at the median in this script), and `fast` moves little. `--profile fast` prints the sentence "fast changes the hand-off settle and, on Gemini, the end-of-speech silence; real speed comes from shape (3.4)".
 
 **Live console** (TTY stderr): the same line format as the demo, one line per settled receipt, not per state; problems include their fix; a silence over 4 s prints why (`waiting on refund_policy`, `holding the answer: caller talking`). At the end of a call, one line: `3 of 9 turns handed over (33%), 1 missed and recovered, 0 unheard, 2 steers superseded, 1 cut-in, first word p50 1.7 s, answers p50 5.2 s`.
 

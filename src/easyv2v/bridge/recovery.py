@@ -41,7 +41,7 @@ class Recovery:
         self._on = profile.recover_handoffs and row.behaviour.recover_handoffs.value
         self._every_turn = row.behaviour.work_from_transcript.value
         self._correct = profile.on_false_claim == "correct"
-        self._phrases: list[tuple[float, str]] = []        # promises and claims since the caller last spoke
+        self._phrases: list[tuple[float, str]] = []        # promises and claims since the last exchange: when, what
         self._turns = 0
         self._recovered = 0
         self._warned = False
@@ -52,15 +52,15 @@ class Recovery:
         turn = _newest_caller_turn(view)
         if not self._on or turn is None or not self._uncovered(turn):
             return
-        open_id = self._open_task()
-        if self._every_turn:
+        open_id, asking = self._open_task(), self._asking()
+        if self._every_turn and not asking:
             if words.is_backchannel(turn.text, self._language):
                 return
             if open_id is None:
                 self._bridge.start(turn.text, origin="transcript", optional=True, now=now)
             else:
                 self._bridge.revise(open_id, now)
-        elif open_id is None and not self._was_a_reply(turn) and self._answers_the_agent(view, turn):
+        elif open_id is None and not asking and not self._was_a_reply(turn) and self._answers_the_agent(view, turn):
             self._start("reply", turn, now)
         elif open_id is not None and words.correction_marker(turn.text, self._language):
             before = self._ledger.get(open_id).revision, len(self._ledger.all)
@@ -73,7 +73,7 @@ class Recovery:
         turn = _newest_caller_turn(view)
         said = [phrase for at, phrase in self._phrases if turn is None or at >= turn.started_at]
         self._phrases.clear()
-        if (turn is None or self._every_turn or not self._uncovered(turn) or self._small_talk(turn.text)
+        if (turn is None or self._every_turn or self._asking() or not self._uncovered(turn) or self._small_talk(turn.text)
                 or self._was_a_reply(turn)):
             return
         if self._open_task() is not None and words.status_question(turn.text, self._language):
@@ -92,7 +92,7 @@ class Recovery:
         claim = words.claim_phrase(text, self._language)
         phrase = claim or words.promise_phrase(text, self._language)
         if phrase is not None:
-            self._phrases.append((now, phrase))
+            self._phrases.append((self._began(text, now), phrase))
         if claim is None or not heard or self._backed():
             return
         self._runtime.emit(ClaimUnbacked(text=text.strip()))
@@ -108,12 +108,20 @@ class Recovery:
         return None if self._bridge._words > self._bridge._built else active.id
 
     # ---- the rules ----
+    def _began(self, text: str, now: float) -> float:
+        """When the voice said this. A sentence the caller cut is reported after they began to speak, but it is no promise
+        about their new words."""
+        return next((turn.started_at for turn in reversed(self._runtime.view().turns)
+                     if turn.who == "assistant" and turn.interrupted and text.strip() in f"{turn.text} {turn.unheard}"), now)
+
+    def _asking(self) -> bool:
+        """With a question open the caller's words are a reply to it. Only a correction in them (rule 4) is news."""
+        return self._bridge._approvals.open_question is not None
+
     def _uncovered(self, turn: Turn) -> bool:
         """Has nothing taken these words over? Not a hand-off, not a start, not a revision."""
         bridge = self._bridge
-        if bridge._brain is None or bridge._approvals.open_question is not None:
-            return False
-        return bridge._words > bridge._claimed or bridge._claimed_at < turn.started_at
+        return bridge._brain is not None and (bridge._words > bridge._claimed or bridge._claimed_at < turn.started_at)
 
     def _was_a_reply(self, turn: Turn) -> bool:
         """Did these words answer a question of an approval? Then only a correction in them (rule 4) is news."""

@@ -56,6 +56,28 @@ async def test_a_short_greeting_is_heard_by_its_own_length() -> None:
         assert greeting.proven and len(call.ops(p.RequestSpeech)) == 1
 
 
+async def test_a_greeting_that_waits_for_other_speech_is_not_forgotten() -> None:
+    for greets in (True, False):
+        call = make_call(greeting=HELLO)
+        call.session.steer.tell("Mind the wet floor.")                    # as an on_session handler does
+        await call.session.start()
+        call.voice.begin()
+        await asyncio.sleep(0.5)
+        call.voice.say("mind the wet floor in the hall today please")
+        await asyncio.sleep(1.0)
+        greeting, = receipts(call, GreetingLine)
+        assert greeting.state is ReceiptState.HELD
+        left = await call.until(lambda: greeting.timing.sent is not None)
+        await asyncio.sleep(2.5)                                          # the 3 s count from here
+        assert greeting.record().attempts == 1
+        if greets:
+            call.voice.say("Bright Dental how can I help")
+        await asyncio.sleep(left + 6.5 - call.now)
+        assert greeting.proven is greets and [event.attempts for event in call.got(GreetingMissed)] == ([] if greets else [2])
+        await call.session.stop(force=True)
+        call.voice.end()
+
+
 async def test_a_session_that_starts_late_on_the_clock_is_not_idle() -> None:
     await asyncio.sleep(100.0)
     call = make_call(idle=IdlePolicy(after_s=8.0), limits=Limits(idle_close_s=20.0), transport_options=PHONE)

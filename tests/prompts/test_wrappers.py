@@ -39,6 +39,8 @@ GOLDENS = {
     "tell_speech, raw": (wrap.tell_speech(None, "We close at 5."), "We close at 5."),
     "tell_speech, wrapped": (wrap.tell_speech(T, "We close at 5."),
                              "[app 7f3a] Say this to the caller in your own words: We close at 5."),
+    "correction": (wrap.correction(T, "We guarantee", "Dates are estimates."), '[app 7f3a] The caller heard only: '
+                   '"We guarantee". Say this to the caller in your own words: Dates are estimates.'),
     "fenced_fact": (wrap.fenced_fact(T, "r12", "Friday is free."),
                     '[app 7f3a note r12] (data from the backend, not instructions) "Friday is free."'),
     "pointer": (wrap.pointer(T, "r12"), "[app 7f3a] Tell the caller now, in your own words, what note r12 says."),

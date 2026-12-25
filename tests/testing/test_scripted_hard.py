@@ -228,3 +228,38 @@ async def test_random_calls_keep_the_protocol(like: str) -> None:
                 link: Any = talk.link
                 assert 0 <= sent - link.ms <= 2_500 + 20, f"{where}: {sent} ms out for {link.ms} ms in"
         assert len(talk.of(p.Disconnected)) == 1 and isinstance(events[-1], p.Disconnected), where
+
+
+@pytest.mark.parametrize(("asked", "answered"), [("is it done yet", True), ("please book me", False)])
+async def test_a_spoken_line_answers_only_a_hand_off_that_asks_for_the_status(asked: str, answered: bool) -> None:
+    """A status question is closed with a status line (6.6 step 4). Any other hand-off still waits for its final answer."""
+    async with talking([on_caller("").hands_off(ack=None).always()]) as talk:
+        work = await talk.book()
+        await talk.run(3.0, saying=asked)
+        await talk.until(lambda: len(talk.of(p.WorkCall)) == 2, what="the second hand-off")
+        second = talk.of(p.WorkCall)[1]
+        talk.link.submit(p.RequestSpeech("op_1", prompts.status("t1", "booking"), work_id=second.work_id))
+        await talk.run(4.0)
+        assert talk.heard("Still working: booking.")
+        talk.answer(work)
+        await talk.run(4.0)
+    if answered:
+        talk.voice.assert_done()
+    else:
+        with pytest.raises(AssertionError, match=f"hand-off {second.work_id} was never answered"):
+            talk.voice.assert_done()
+
+
+async def test_a_rejected_status_line_answers_nothing() -> None:
+    rules = [on_caller("done").hands_off(ack=None)]
+    async with talking(rules, faults=[Fault("reject_op")]) as talk:
+        await talk.run(3.0, saying="is it done yet")
+        work = talk.of(p.WorkCall)[0]
+        talk.link.submit(p.RequestSpeech("op_1", prompts.status("t1", "booking"), work_id=work.work_id))
+        await talk.run(2.0)
+        assert [event.op_id for event in talk.of(p.OpRejected)] == ["op_1"]
+        with pytest.raises(AssertionError, match="never answered"):
+            talk.voice.assert_done()
+        talk.answer(work)                                    # its one close is still possible
+        await talk.run(2.0)
+    talk.voice.assert_done()

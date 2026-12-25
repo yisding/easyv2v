@@ -121,7 +121,7 @@ async def test_admission_pipeline_order_and_each_denial() -> None:
     def refuse(call: ToolCall, view: Any) -> Deny:
         return Deny("over the limit")
     gate: list[Any] = [refuse]
-    s = Setup(allow_writes=False, gate=lambda call, view: gate[0](call, view), gate_timeout_s=0.01)
+    s = Setup(allow_writes=False, gate=lambda call, view: gate[0](call, view))
     s.stages.closed.add("book")
     s.gateway.block_writes("monitor", s.runtime.now + 5)
     s.ledger.revise("t1", "make it Thursday")
@@ -373,7 +373,7 @@ async def test_gate_exception_and_timeout_deny() -> None:
         await asyncio.sleep(30)
         return Allow()
     for gate, rule in ((broken, "gate"), (slow, "timeout"), (lambda call, view: True, "gate")):
-        s = Setup(gate=gate, gate_timeout_s=0.02)
+        s = Setup(gate=gate, gate_timeout_s=0.02 if gate is slow else 5.0)      # a plain gate runs in a real thread
         ruling = await s.tools.admit("book", {"day": "Friday"}, "a")
         assert isinstance(ruling, Deny) and "bad config" not in ruling.reason
         assert s.denials == [rule] and s.ran == []
@@ -699,3 +699,50 @@ async def test_equal_calls_admitted_before_either_ran(name: str, order: Any) -> 
     assert len(s.ran) == 1 and all(isinstance(item, Exception) for item in results)
     refused = [item for item in results if isinstance(item, ToolRefused)]
     assert refused and "It was not run again." in refused[0].reason
+
+
+# ---- an agent whose tools cannot wait (tool control ABORT) -----------------------------------------------
+async def test_admission_at_once_runs_a_plain_gate_and_refuses_what_waits() -> None:
+    """A tool node calls the hook inside a task, where admit() would send the gate to a thread and wait for it."""
+    async def waits(call: ToolCall, view: Any) -> Allow:
+        await asyncio.sleep(0)
+        return Allow()
+
+    def now(gate: Any = None, *, before: Callable[[Setup], object] = lambda s: None, **rule: Any) -> tuple[Setup, Any]:
+        s = Setup(gate=gate, **rule)
+        before(s)
+        return s, s.tools._admit_now("book", {"day": "Friday"}, "a")
+    assert asyncio.current_task() is not None
+    s, ruling = now(lambda call, view: Allow())
+    assert ruling == Allow() and s.statuses() == ["running"]
+    s.tools.finished("a", ok=True, result="booked")
+    assert s.tools._admit_now("book", {"day": "Friday"}, "b") == Replayed("booked")
+    s, ruling = now(lambda call, view: Deny("over the limit"))
+    assert "over the limit" in ruling.reason and s.denials == ["gate"]
+    for s, ruling in (now(waits), now(lambda call, view: AskCaller("Shall I?")), now(confirm=lambda call: "Shall I?"),
+                      now(before=lambda s: s.floor(Floor.CALLER))):
+        assert ruling is None and s.statuses() == ["denied"] and s.gateway.writes_in_flight() == 0
+        assert s.caller.asked == [] and s.runtime.emitted(Problem) == []       # the caller is not asked for nothing
+
+
+async def test_a_call_admitted_at_once_is_unknown_when_its_run_is_cancelled() -> None:
+    s = Setup(gate=lambda call, view: Allow())
+
+    async def run() -> None:
+        assert s.tools._admit_now("book", {"day": "Friday"}, "a") == Allow()
+        await asyncio.sleep(3600)
+    running = later(run())
+    await turns()
+    running.cancel()
+    await asyncio.gather(running, return_exceptions=True)
+    await turns()
+    assert s.statuses() == ["unknown"]
+
+
+async def test_two_equal_calls_admitted_at_once_do_not_both_run() -> None:
+    """Such an agent never calls run(), so the first call may be running although it does not look started."""
+    s = Setup()
+    assert s.tools._admit_now("book", {"day": "Friday"}, "a") == Allow()
+    assert s.tools._admit_now("book", {"day": "Friday"}, "b") is None
+    assert s.statuses() == ["running", "denied"]
+    assert s.tools._admit_now("book", {"day": "Monday"}, "c") == Allow()

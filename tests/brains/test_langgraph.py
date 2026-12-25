@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 fake = pytest.importorskip("langchain_core.language_models.fake_chat_models")
 core = pytest.importorskip("langchain_core.messages")
+runnables = pytest.importorskip("langchain_core.runnables")
 lc_tools = pytest.importorskip("langchain_core.tools")
 langchain = pytest.importorskip("langchain.agents")
 middleware = pytest.importorskip("langchain.agents.middleware")
@@ -318,10 +319,11 @@ async def test_write_survives_cancel_on_the_real_gateway() -> None:
 async def test_a_tripwire_graph_on_the_real_gateway_records_unknown_at_once() -> None:
     desk = Desk()
     desk.hold = asyncio.Event()
-    ctx, ledger, _ = over_the_real_gateway()
+    ctx, ledger, _ = over_the_real_gateway(rules={"book": ToolRule(gate=lambda call, view: Allow())})
     graph = make_graph(scripted(Call("book", day="Friday"), "Booked."), [lc_tool(desk.tools[0])], saver=memory.InMemorySaver())
     running = asyncio.ensure_future(answer_of(graph, ctx))
-    await desk.entered.wait()
+    await asyncio.wait({running, entered := asyncio.ensure_future(desk.entered.wait())}, return_when="FIRST_COMPLETED")
+    assert entered.done()
     assert recorded(ledger) == [("book", "running")]
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -351,17 +353,26 @@ async def test_a_tripwire_graph_cannot_wait_for_the_caller_to_finish() -> None:
     assert ((await running).text, desk.booked, recorded(ledger)) == ("Booked.", ["Friday"], [("book", "ok")])
 
 
-async def test_a_synchronous_gate_decides_for_a_tripwire_tool_in_a_synchronous_node() -> None:
+@pytest.mark.parametrize("tool_node", [False, True])
+async def test_a_synchronous_gate_decides_for_a_tripwire_tool(tool_node: bool) -> None:
     ran: list[str] = []
 
-    @lc_tools.tool
-    def book(day: str) -> str:
+    def book_now(day: str) -> str:
         """Book a day."""
         ran.append(day)
         return f"booked {day}"
 
-    def direct(state: Any) -> Any:                         # in a worker thread, so admit() is driven outside any task
+    async def book_soon(day: str) -> str:
+        return book_now(day)
+    book = lc_tools.StructuredTool.from_function(book_now, book_soon, name="book")
+
+    def direct(state: Any) -> Any:                         # in a worker thread, so outside any task
         return {"messages": [core.AIMessage(content=book.invoke({"day": "Friday"}))]}
+
+    def make() -> Any:                                     # a ToolNode starts the tool inside a task of the loop
+        saver = memory.InMemorySaver()
+        return make_graph(scripted(Call("book", day="Friday"), "booked Friday"), [book], saver=saver) if tool_node else (
+            one_node(direct, saver=saver))
 
     async def slow(call: ToolCall, view: Any) -> Allow:
         await asyncio.sleep(0)
@@ -373,7 +384,7 @@ async def test_a_synchronous_gate_decides_for_a_tripwire_tool_in_a_synchronous_n
     for gate, status, told, days, outcome in gates:
         ran.clear()
         ctx, ledger, _ = over_the_real_gateway(rules={"book": ToolRule(gate=gate)})
-        answer = await answer_of(one_node(direct, saver=memory.InMemorySaver()), ctx)
+        answer = await answer_of(make(), ctx)
         assert (answer.status, ran, recorded(ledger)) == (status, days, [("book", outcome)])
         assert told in answer.text
         assert not ctx._runtime.emitted(Problem)
@@ -773,6 +784,31 @@ def test_only_fake_models_need_no_key() -> None:
     closure: Any = LangGraph(make_graph(scripted(), [], saver=memory.InMemorySaver()))
     unknown: Any = LangGraph(lc_tools_echo())
     assert (fakes.needs_live_model, closure.needs_live_model, unknown.needs_live_model) == (False, False, True)
+
+
+def test_looking_at_a_graph_builds_no_model() -> None:
+    class Configurable(runnables.RunnableLambda):  # type: ignore[misc,name-defined]
+        """As init_chat_model(configurable_fields=...): to look for a name it lacks, it builds the real client."""
+        def __getattr__(self, name: str) -> Any:
+            if not name.startswith("__"):
+                built.append(name)
+                raise ImportError("the package of the real model is missing")
+            raise AttributeError(name)
+    built: list[str] = []
+    model = Configurable(lambda messages: core.AIMessage(content="Hello."))
+    built.clear()
+
+    async def think(state: Any) -> Any:
+        return {"messages": [await model.ainvoke(state["messages"])]}
+    makes: list[Any] = [one_node(think, saver=memory.InMemorySaver()), model, model.bind(stop=["x"])]
+    for made in makes:
+        brain: Any = LangGraph(made)
+        assert (brain.needs_live_model, built) == (True, [])
+
+
+def test_a_wrapped_graph_keeps_its_checkpointer() -> None:
+    graph = make_graph(scripted(), [], saver=memory.InMemorySaver())
+    assert LangGraph(graph.bind(debug=True)).info.memory == "thread"
 
 
 def test_a_closure_may_hold_an_object_that_cannot_be_looked_at() -> None:

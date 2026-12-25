@@ -300,10 +300,9 @@ class PlaybackLedger:
         if segment in self._segments:
             self._segments[segment].ended = True
 
-    def _name_clip(self, clip_id: str, text: str) -> None:
-        clip = self._clip(clip_id)
-        if clip is not None:
-            clip.text = text
+    def _begin_clip(self, clip_id: str, text: str, total: int) -> None:
+        """From now on `clip_id` means this playing of it: an earlier one proves nothing about it."""
+        self._clips.append((clip_id, _Clip(self._epoch, self._written, total, text=text, seen_at=self._now)))
 
     @property
     def _written(self) -> int:
@@ -339,6 +338,10 @@ class PlaybackLedger:
     def _doubt(self, segment: int) -> None:
         """Its text may not be its own: confidence is low from here on."""
         self._segment(segment).gap = True
+
+    def _shortest_s(self, text: str) -> float:
+        """Seconds that this text takes to say at the very least."""
+        return self._least(len(text), len(text.split())) / self._rate
 
     def _too_soon(self, segment: int, text: str) -> bool:
         """Is this, as the segment's first text, more than its audio can hold so far?"""

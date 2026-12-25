@@ -19,7 +19,7 @@ from easyv2v.steering.stages import StageDecision
 from easyv2v.types import Floor, LatencyClass, LatencyCost, Strength, TaskStatus, Told
 from easyv2v.view import CallHandle
 from tests.bridge.rig import BIDI, DUPLEX, Rig
-from tests.support import double, make_clip, make_row, make_tool
+from tests.support import assistant, double, make_clip, make_row, make_tool
 from tests.support.runtime import DEFAULT_PLAN
 
 S = ReceiptState
@@ -453,3 +453,57 @@ async def test_an_answer_heard_with_low_confidence_is_heard_once() -> None:
     for _ in range(4):
         rig.results.on_caller_turn(rig.now)
     assert len(rig.runtime.issued) == 1 and [event.told for event in rig.runtime.emitted(AnswerTold)] == ["heard"]
+
+
+async def test_the_answer_clock_runs_from_the_last_words_to_the_line_that_answers() -> None:
+    rig = Rig()
+    await rig.running("Book me in on Thursday.")
+    await rig.silence(4.0)
+    rig.say("No, on Friday.")
+    said_at = rig.now
+    await rig.silence(0.3, step=0.1)
+    rig.call()                                             # the revision starts the clock again
+    await rig.advance(0.4)
+    rig.agent.runs[-1].answer("Friday is free.")
+    await rig.turn()
+    rig.move(rig.answers[-1], S.SENT, sent=rig.now)
+    turns = rig.runtime.view().turns
+    heard = [assistant("Let me check that.", said_at + 0.5), assistant("Friday is free.", rig.now + 1.0)]
+    rig.runtime.set_view(turns=(*turns, *heard, assistant("Anything else?", rig.now + 4.0)))
+    rig.move(rig.answers[-1], S.OBSERVED, effect=rig.now + 2.0)      # the match was complete later in the line
+    [told] = rig.runtime.emitted(AnswerTold)
+    assert told.answer_ms == pytest.approx((rig.now + 1.0 - said_at) * 1000)
+
+
+async def test_the_answer_clock_in_a_line_that_was_under_way() -> None:
+    """ "Let me check that. Friday is free." without a pause: the clock ends at the first words after the answer had left."""
+    rig = Rig()
+    rig.say("Is Friday free?")
+    said_at = rig.now
+    rig.call()
+    await rig.advance(0.4)
+    rig.agent.runs[-1].answer("Friday is free.")
+    await rig.turn()
+    sent = rig.now
+    rig.move(rig.answers[-1], S.SENT, sent=sent)
+    turns = rig.runtime.view().turns
+    rig.runtime.set_view(turns=(*turns, assistant("Let me check that. Friday is free.", sent - 0.5)))
+    rig.move(rig.answers[-1], S.OBSERVED, opportunity=sent + 0.6, effect=sent + 1.4)
+    [told] = rig.runtime.emitted(AnswerTold)
+    assert told.answer_ms == pytest.approx((sent + 0.6 - said_at) * 1000)
+
+
+async def test_the_answer_clock_starts_when_a_caller_who_was_still_talking_ends() -> None:
+    rig = Rig()
+    rig.say("Book me in on Thursday", end=False)
+    at = rig.now
+    rig.runtime.set_floor(Floor.CALLER)
+    rig.call()
+    await rig.advance(2.0)
+    rig.runtime.set_floor(Floor.WORKING, caller_quiet_s=0.0)
+    rig.end_utterance("Book me in on Thursday", at)
+    ended = rig.now
+    rig.agent.runs[-1].answer("Thursday is booked.")
+    await rig.advance(1.0)
+    rig.move(rig.answers[-1], S.SENT, S.OBSERVED, effect=rig.now)
+    assert rig.runtime.emitted(AnswerTold)[0].answer_ms == pytest.approx((rig.now - ended) * 1000)

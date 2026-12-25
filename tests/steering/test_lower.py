@@ -267,6 +267,13 @@ def test_now_interrupts_as_the_row_can() -> None:
     assert isinstance(fix, RequestSpeech)
 
 
+def test_a_correction_that_quotes_what_was_heard_is_not_wrapped_again() -> None:
+    quoted = f'[app {T}] The caller heard only: "We". Say this to the caller in your own words: No.'
+    (fix,) = lowered(d.Correct(quoted), BIDI)
+    assert fix.text == quoted and fix.interrupt
+    assert lowered(d.Correct(quoted, trusted=False), BIDI)[0].text.startswith(f"[app {T} note r1]")    # data stays fenced
+
+
 def test_stage_note_lowering_per_stage_via() -> None:
     stage = d.StageNote("Book it.")
     text = wrap.stage_note(T, "book", 2, "Book it.")

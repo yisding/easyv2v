@@ -615,6 +615,29 @@ def test_hold_on_burst_output_counts_from_the_time_it_is_due(timeout: Any) -> No
     assert rig.total("added_hold_ms") <= 600
 
 
+@pytest.mark.parametrize("lags", [(100,) * 8, (0, 100, 200, 300, 400, 500, 500, 500)])
+def test_hold_on_burst_output_is_paid_once(lags: tuple[int, ...]) -> None:
+    """The text comes at the pace of speech and ever later. No frame waits again once the reply has begun."""
+    rig = Rig(BIDI, hold_ms=1_100, hold_timeout="drop")
+    rig.player.arm_hold("m")
+    words = ["alpha", "bravo", "charlie", "delta", "foxtrot", "golf", "hotel", "india"]
+    rig.burst(" ".join(words), "g1")
+    chars = 0
+    for step in range(200):
+        for index, word in enumerate(words):
+            if step * 20 == index * 300 + 300 + lags[index]:
+                rig.text(word + " ", generation="g1")
+                chars += len(word) + 1
+                rig.player.pass_text(1, chars)
+        if step == 130:
+            rig.end("g1")
+        rig.step()
+    assert rig.truth == " ".join(words) and rig.total("dropped_unchecked_ms") == rig.total("released_unchecked_ms") == 0
+    assert [report.added_hold_ms for _, report in rig.reports if report.added_hold_ms] == [1_100]
+    wrote = [at for at, report in rig.reports if report.wrote_ms]
+    assert wrote == list(range(wrote[0], wrote[-1] + 20, 20)), "no gap inside the reply"
+
+
 # ---- clips -----------------------------------------------------------------------------------------------
 
 def test_clip_exclusive_progress_and_confirmed_end() -> None:
@@ -649,6 +672,26 @@ def test_clip_exclusive_progress_and_confirmed_end() -> None:
     rig.say("back again")
     rig.quiet(200)
     assert rig.truth == before + " this call is recorded back again"
+
+
+def test_an_earlier_playing_proves_nothing_about_the_next_one() -> None:
+    """The same clip twice. The second one is stopped before its first frame, then played in full."""
+    rig = Rig()
+    clip = make_clip("this call is recorded")
+    rig.player.play_clip(clip, "a", rig.now)
+    rig.idle(1_400)
+    assert rig.first("clip_done") is not None
+    rig.player.play_clip(clip, "b", rig.now)
+    assert rig.step().clip_done is None and rig.player.audible
+    rig.player.stop_clip("b", rig.now)
+    rig.player.play_clip(clip, "c", rig.now)
+    cut = rig.player.stop_clip("c", rig.now)
+    assert (cut.heard.text, cut.heard.unheard, rig.player.ledger.clip_heard(clip.id)) == ("", clip.text, 0.0)
+    rig.player.play_clip(clip, "d", rig.now)
+    begun = rig.now
+    while rig.step().clip_done is None:
+        assert rig.now < begun + 2.0
+    assert rig.now >= begun + 1.2 and rig.player.ledger.clip_heard(clip.id) == 1.0
 
 
 def test_clip_stalled_at_deadline() -> None:
@@ -735,6 +778,27 @@ def test_late_text_of_a_fenced_sentence_is_not_the_resumed_segment() -> None:
     rig.quiet(700)
     assert (rig.player.heard(1).text, rig.player.heard(2).text) == ("", "four five")
     assert rig.player.heard(2).confidence is Confidence.LOW                        # an estimate, and marked as one
+
+
+def test_late_words_of_a_silenced_speech_are_not_credited_to_the_next() -> None:
+    """No times, and text 1.2 s behind the sound: what comes before the new speech can have text is the old one's."""
+    rig = Rig(DUPLEX)
+    old, new = "zero one two three four five".split(), "alpha bravo charlie delta".split()
+    start = len(old) * 300 + 600
+    due = {(index + 1) * 300 + 1_200: word for index, word in enumerate(old)}
+    due |= {start + (index + 1) * 300 + 1_200: word for index, word in enumerate(new)}
+    frames = {0: rig.frames(" ".join(old)), start // 20: rig.frames(" ".join(new))}
+    pcm = {begin + index: frame for begin, some in frames.items() for index, frame in enumerate(some)}
+    for step in range(max(due) // 20 + 1):
+        rig.step(pcm.get(step, bytes(PCM24.bytes_for(20))), LOUD if step in pcm else 0.0)
+        if rig.ms == 1_200:
+            rig.player.cut("silence", rig.now)
+        if word := due.get(rig.ms):
+            rig.text(f" {word}")
+    first, second = rig.player.heard(1), rig.player.heard(2)
+    assert (first.text + first.unheard).split() == old and second.text.split() == new
+    assert rig.truth.split() == [*old[:4], *new] and first.text.split() == old[:len(first.text.split())]
+    assert first.text and second.confidence is not Confidence.HIGH
 
 
 # ---- found in review -------------------------------------------------------------------------------------

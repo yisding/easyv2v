@@ -79,9 +79,11 @@ async def test_planned_rollover_at_a_pause_with_a_voice_that_speaks_too_early(tm
 
 
 async def test_planned_rollover_at_a_pause_brings_the_turns_of_the_meantime(tmp_path: Path) -> None:
-    """The new session takes 4 s to start. What is said in that time is in no seed: it follows as one note."""
+    """The new session takes 4 s to start. What is said in that time is in no seed: it follows as one note, with the next
+    thing that happens on the line (6.4: never alone onto a quiet one)."""
     model = ScriptedVoiceModel([on_caller("tell me").says("We are open from nine to five every day."),
-                                on_caller("saturday").says("Saturday is fine too.")],
+                                on_caller("saturday").says("Saturday is fine too."),
+                                on_caller("parking").says("Parking is free.")],
                                like=LIVE, faults=[Fault("go_away", ms=60_000), Fault("slow_start", nth=2, ms=4_000)])
     async with calling(tmp_path, model) as call:
         await call.caller.says("tell me the hours")
@@ -92,11 +94,15 @@ async def test_planned_rollover_at_a_pause_brings_the_turns_of_the_meantime(tmp_
         await call.caller.hears("saturday is fine")
         await call.until(lambda: call.events(LinkRestored), "the new session", limit_s=30.0)
         await call.caller.quiet(for_s=2.0)
+        await call.caller.says("and the parking")
+        await call.caller.hears("parking is free")
+        await call.caller.quiet(for_s=2.0)
     switched_at = call.events(LinkRestored)[0].at
     seeds = [str(record["data"]) for record in call.journal("setup")]
     assert "nine to five" in seeds[-1] and "Saturday is fine" not in seeds[-1]
     told = [str(record["data"]) for record in call.sent("append_fact") if record["t"] >= switched_at - 0.01]
-    assert call.caller.heard_text == "We are open from nine to five every day. Saturday is fine too.", "nobody reads it out"
+    assert call.caller.heard_text == ("We are open from nine to five every day. Saturday is fine too. "
+                                       "Parking is free."), "nobody reads the note out"
     assert len(told) == 1 and "on saturday" in told[0] and "Saturday is fine too." in told[0]
     assert call.events(LinkRestored)[0].gap_ms <= 20
 

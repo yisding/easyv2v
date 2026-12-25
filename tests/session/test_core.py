@@ -11,11 +11,13 @@ from easyv2v.events import (
     DirectiveState,
     MonitorTripped,
     Problem,
+    ReplyTimed,
     StageRefused,
+    StopPhrase,
 )
 from easyv2v.models import protocol as p
-from easyv2v.oversight import Block, GoToStage, StopWork
-from easyv2v.playback.player import Edge
+from easyv2v.oversight import Block, GoToStage, StopHeard, StopWork
+from easyv2v.playback.player import Edge, PumpReport
 from easyv2v.session import ports
 from easyv2v.steering.delivery import Release
 from easyv2v.steering.directives import AnswerLine, Note, QuestionLine, StatusLine, Tell
@@ -24,7 +26,7 @@ from easyv2v.steering.stages import Stage, StageDecision
 from easyv2v.transports.protocol import KeyPressed, Played, Playhead, TransportClosed
 from easyv2v.types import Floor, LatencyClass, LatencyCost, Strength
 from tests.session.core_kit import CoreRig
-from tests.support import FakePlayer, calls_to, script
+from tests.support import FakePlayer, calls_to, make_floor, make_task, script
 
 AFTER = ["Gateway.on_floor", "Results.on_floor", "FloorTracker.utterance_ended", "FloorTracker.caller_settled",
          "FloorTracker.exchange_settled", "Delivery.expired", "Delivery.due"]
@@ -322,6 +324,52 @@ async def test_transcripts_are_filed_where_the_player_put_them() -> None:
     said = p.Transcript("caller", "a table")                           # and the caller's words reach the player too
     rig.post(ports.FromModel(at=rig.now, event=said, conn=1))
     assert player.called("on_transcript")[-1][0] is said
+
+
+async def test_one_stop_is_one_event_and_every_piece_renews_the_write_block() -> None:
+    rig = CoreRig()
+    script(rig.parts.oversight, on_caller_partial=(StopHeard("wait"),))
+    told = 0
+    for text in ("wait", " one", " more thing"):
+        names = rig.post(ports.FromModel(at=rig.now, event=p.Transcript("caller", text), conn=1))
+        told += names.count("Bridge.on_stop_phrase")
+        assert ("player.close" in names) == (text == "wait")
+    assert told == 3 and len([event for event in rig.published if isinstance(event, StopPhrase)]) == 1
+
+
+async def test_a_hold_is_charged_to_the_reply_it_delayed() -> None:
+    for next_starts_with in ("settled", "voice"):
+        rig = CoreRig()
+        player = rig.parts.player
+        assert isinstance(player, FakePlayer)
+
+        def tick(player: FakePlayer = player, rig: CoreRig = rig, **report: Any) -> None:
+            player.report = PumpReport(20, False, report.pop("added_hold_ms", 0), **report)
+            rig.tick()
+        tick(added_hold_ms=640)                                        # late in a reply that has been timed
+        if next_starts_with == "settled":
+            script(rig.parts.floor, exchange_settled=True)
+            tick()
+            script(rig.parts.floor, exchange_settled=False)
+        else:
+            rig.post(ports.CallerVoice(at=rig.now, speaking=True))
+            rig.post(ports.CallerVoice(at=rig.now, speaking=False, last_voiced_at=rig.now))
+        rig.post(ports.FromModel(at=rig.now, event=p.Transcript("caller", "and on friday"), conn=1))
+        tick(added_hold_ms=40, played_onset=1)
+        rig.now += 1.0
+        tick()
+        assert [event.added_hold_ms for event in rig.published if isinstance(event, ReplyTimed)] == [40]
+
+
+async def test_the_onset_of_the_voice_does_not_resolve_fresh_caller_words() -> None:
+    rig = CoreRig()
+    script(rig.parts.ledger, active=make_task())
+    rig.post(ports.FromModel(at=rig.now, event=p.Transcript("caller", "actually friday"), conn=1))
+    script(rig.parts.floor, state=make_floor(Floor.VOICE, turn="committed", model_speaking=True))
+    assert "Delivery.fresh_words" not in rig.tick()
+    script(rig.parts.floor, state=make_floor(Floor.QUIET, turn="committed"))
+    rig.tick()
+    assert calls_to(rig.parts.delivery, "fresh_words") == [("t1", False)]
 
 
 async def test_the_floor_is_told_which_hand_offs_were_answered() -> None:

@@ -15,6 +15,9 @@ bug: say which, do not work around it.
 | `tests/contract/` | shared suites that every model, transport and agent adapter must pass |
 | `tests/foundation/`, `tests/test_rules.py` | the contracts and the model table against the specification; the import rules |
 | `tests/<package>/` | the tests of one work package |
+| `tests/e2e/` | whole calls: the real session and its real parts, with a scripted voice or a fake provider server; the random-order test (`EASYV2V_SEEDS`, 2,000 by default); the demo from a built wheel |
+| `tests/cli/`, `tests/docs/` | the app and the commands; the README, every example with `--scripted`, and the generated documents |
+| `examples/` | one runnable file per topic; without a key with `--scripted`. Two recipes are type-checked only |
 | `probes/` | live probes; they need provider keys and never run in CI |
 
 ## Run the gates
@@ -28,6 +31,8 @@ uv run pytest
 ```
 
 Run one package's tests with `uv run pytest tests/steering`, and Python 3.11 with `uv run --python 3.11 --isolated pytest`.
+`README.md` (the demo), `llms.txt`, `docs/latency.md`, `docs/models.md` and `docs/reference/` hold generated text: after a change of the
+demo, the model table, the errors or the events, run `uv run easyv2v docs --write .`.
 When several people share one checkout, give mypy its own `--cache-dir=.mypy_cache/<name>` and pytest
 `-p no:cacheprovider`. `ruff format` is not a gate, and short fields may share a line.
 

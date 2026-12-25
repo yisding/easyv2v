@@ -38,8 +38,8 @@ def follow(session: Session) -> None:
 1. **Hand-off.** The voice passes work on. easyv2v waits a moment (at most 0.35 s) for the caller's last words, and rebuilds the
    request from the transcript.
 2. **Running.** One run at a time. The conversation goes on. The caller hears "still working" after 6 s of silence, which is a
-   request to the voice; with `BridgePolicy(waiting_clip=...)` or `speaker=` our own audio follows, and that is certain. It is due after 12 s of silence, and
-   waits up to a few seconds more when the voice has just been asked to speak (14 s in our offline tests).
+   request to the voice. With `BridgePolicy(waiting_clip=...)` or `speaker=` our own audio follows after 12 s of silence, and that is
+   certain.
 3. **Done.** The answer waits until the caller stops talking, for at most 5 s, and is then given to the voice to say.
 4. **Told.** The transcript of what was played is compared with the answer. An answer that was cut off or never spoken is offered
    once more, and never a third time.

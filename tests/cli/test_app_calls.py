@@ -233,8 +233,9 @@ async def test_a_local_call_prints_banner_console_and_summary(monkeypatch: pytes
     assert lines[0].startswith("easyv2v ") and lines[0].endswith("profile balanced  local")
     at = [next(number for number, line in enumerate(lines) if wanted in line) for wanted in (
         "echo     headset: the caller can interrupt by voice", "journal  off", "Is Thursday morning free?", "task t1 done",
-        "waiting on agent", "nine thirty is free", "t1 told: heard")]
+        "waiting on agent", "nine thirty is free")]
     assert at == sorted(at)                                                          # the banner, then the call as it went
+    assert any("t1 told: heard" in line for line in lines[at[4]:])                   # maybe before the voice ends its sentence
     assert lines[-1].startswith("1 of 1 turns handed over (100%), 0 missed and recovered, 0 unheard, 0 steers superseded")
 
 

@@ -17,8 +17,22 @@ from easyv2v.models.table import Resolved
 from easyv2v.prompts import text as wrappers
 from easyv2v.session.link import LINE_DROPPED, NO_GREETING, RETRY_S, LinkSupervisor
 from easyv2v.session.ports import FromModel, Input, LinkChanged, Parts, TimerFired
-from easyv2v.steering.directives import AnswerLine, Directive, Guide, IdleLine, Note, ReofferLine, Say, StateCard, Tell
-from easyv2v.steering.receipts import Evidence, EvidenceKind, Receipt, ReceiptBook, ReceiptState
+from easyv2v.steering.delivery import Pending
+from easyv2v.steering.directives import (
+    AnswerLine,
+    Directive,
+    Guide,
+    HeardNote,
+    IdleLine,
+    Note,
+    ProgressNote,
+    ReofferLine,
+    Say,
+    StateCard,
+    Tell,
+    kind_of,
+)
+from easyv2v.steering.receipts import Evidence, EvidenceKind, Receipt, ReceiptBook, ReceiptState, Route
 from easyv2v.steering.store import DesiredState, card_tag
 from easyv2v.text import estimate_tokens
 from easyv2v.types import Floor
@@ -382,14 +396,16 @@ async def test_a_failed_rebase_leaves_the_rollover_in_place() -> None:
 # ---- what the new session knows -------------------------------------------------------------------------------
 async def test_catch_up_fact_after_switch_and_resume() -> None:
     before = (caller("I need a visit", 1.0), assistant("Which day?", 3.0))
-    # the turns heard between the snapshot and the switch go out as one fact
+    # the turns heard between the snapshot and the switch are one note. On a quiet line this voice would read it out, so
+    # the delivery engine finds its moment; and it fits one append with its wrapper
     rig = Rig(desired=replace(EMPTY, heard=before))
     connect = rig.model.connect
 
     async def while_connecting(*args: Any, **kwargs: Any) -> StubLink:
         link = await connect(*args, **kwargs)
         if kwargs["conn"] == 2:
-            rig.desired = replace(rig.desired, heard=(*before, caller("On Thursday", 5.0), assistant("Fine.", 6.0)))
+            rig.desired = replace(rig.desired, heard=(*before, caller("word " * 180, 4.0), caller("On Thursday", 5.0),
+                                                      assistant("Fine.", 6.0)))
         return link
     rig.model.connect = while_connecting  # type: ignore[method-assign]
     async with rig:
@@ -398,9 +414,12 @@ async def test_catch_up_fact_after_switch_and_resume() -> None:
         await asyncio.sleep(0.2)
         assert rig.link.conn == 2
         assert [turn.text for turn in rig.provider.setup.seed[:-1]] == ["I need a visit", "Which day?"]
-        [fact] = facts(rig.provider)
-        assert "On Thursday" in fact and "Fine." in fact and "Which day?" not in fact
-        assert not rig.runtime.issued                      # nothing but the conversation moved: no state card
+        assert not facts(rig.provider), "nothing goes onto a quiet line"
+        [note] = rig.runtime.issued                        # nothing but the conversation moved: no state card
+        assert isinstance(note.directive, HeardNote) and note.directive.lifetime == "once"
+        text = note.directive.text
+        assert "On Thursday" in text and "Fine." in text and "Which day?" not in text
+        assert estimate_tokens(text) <= 400
     # after a resume: everything since the handle was given
     rig = Rig(BIDI, desired=replace(EMPTY, heard=before))
     async with rig:
@@ -412,6 +431,40 @@ async def test_catch_up_fact_after_switch_and_resume() -> None:
         assert rig.provider.setup.resume_token == "h1" and rig.restored() == ["resume"]
         [fact] = facts(rig.provider)
         assert "On Thursday" in fact and "I need a visit" not in fact
+
+
+async def test_what_is_held_forgets_the_old_session() -> None:
+    """A new session knows no hand-off of the old one, and its history has the turns of an earlier catch-up note."""
+    async with Rig() as rig:
+        rig.runtime.set_floor(Floor.CALLER)
+        lines = (Tell("a slot opened"), ProgressNote("asking the clinic", work_id="w1", task_id="t1"),
+                 HeardNote("Caller: On Thursday", key="catch_up", lifetime="once"))
+        receipts = [rig.issue(line) for line in lines]
+        script(rig.parts.delivery, pending=tuple(
+            Pending(receipt.id, receipt.directive, receipt.plan, kind_of(receipt.directive), 0.0, 1) for receipt in receipts))
+        await asyncio.sleep(3.0)
+        rig.provider.drop()
+        await asyncio.sleep(0.1)
+        assert rig.restored() == ["reseed"]
+        [(item,)] = calls_to(rig.parts.delivery, "offer")
+        assert item.receipt_id == receipts[1].id and item.directive.work_id is None is receipts[1].directive.work_id
+        assert item.issued_at == 0.0, "its longest wait began when it was issued"
+        assert [receipt.state for receipt in receipts] == [ReceiptState.HELD, ReceiptState.HELD, ReceiptState.CANCELLED]
+
+
+async def test_an_answer_that_only_its_call_could_carry_is_refused_after_a_loss() -> None:
+    """The voice takes no text without an open call. What the planner refuses must not wait, or count as delivered: its
+    owner is told, with the id, and may have speaker= say it."""
+    async with Rig(DUPLEX) as rig:
+        await asyncio.sleep(10)
+        rig.runtime.set_floor(replace(make_floor(Floor.QUIET), voice_quiet_s=1000.0))
+        answer = rig.issue(AnswerLine("Nine thirty.", work_id="w1", task_id="t1"), EvidenceKind.WRITTEN)
+        script(rig.parts.ledger, all=(make_task("t1", offers=1),))
+        rig.runtime.plan_for = lambda directive: replace(answer.plan, route=Route.REFUSED)
+        rig.provider.drop()
+        await asyncio.sleep(0.1)
+        assert answer.state is ReceiptState.REFUSED and answer.directive.work_id == "w1"
+        assert calls_to(rig.parts.delivery, "offer") == []
 
 
 async def test_state_that_moved_while_the_link_was_prepared_is_sent() -> None:

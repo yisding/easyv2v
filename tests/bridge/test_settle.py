@@ -145,6 +145,28 @@ async def test_correction_after_write_becomes_follow_up() -> None:
     assert not rig.agent.overlapped
 
 
+async def test_the_last_words_of_a_correction_belong_to_the_follow_up() -> None:
+    """The hand-off comes before the last word of its request. The first task may still be running, or have just ended."""
+    for running in (True, False):
+        rig = Rig()
+        first = await rig.running("Book me in on Thursday.")
+        rig.write()
+        rig.say("Actually make it", end=False)
+        rig.call()
+        if not running:
+            first.answer("Thursday is booked.")
+            await rig.advance(0.05)
+            assert rig.task().status is TaskStatus.DONE and len(rig.agent.runs) == 1
+        rig.say(" Friday", voiced=False, grow=True)
+        assert rig.runtime.journaled("late_words") == ([{"task_id": "t2", "text": " Friday"}] if running else [])
+        await rig.advance(0.4)
+        if running:
+            first.answer("Thursday is booked.")
+            await rig.turn()
+        assert [run.task.request for run in rig.agent.runs[1:]] == ["Actually make it Friday"]
+        assert rig.agent.runs[1].task.id == "t2" and len(rig.ledger.all) == 2
+
+
 async def test_follow_up_lists_already_done() -> None:
     rig = Rig()
     first = await rig.running()

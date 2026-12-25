@@ -104,7 +104,7 @@ a vendor runs on its own servers. The startup banner names those that easyv2v ca
 | Every request reaches the agent | Voices forget hand-offs | Recovery, which catches the clear cases and counts the rest. How many it catches is not measured |
 | Text steering on gemini-live-duplex-1 | It accepts no text after the call has started | Tool results, clips, `session.rebase()` |
 | The transcript is what the caller said | It is the model's report | Gates in your code, and a confirmation by the caller |
-| A fixed limit on silence while your agent works | The spoken "still working" is a request | `BridgePolicy(waiting_clip=...)` or `speaker=`: our audio, 12 to 14 s after the last sound in our offline tests |
+| A fixed limit on silence while your agent works | The spoken "still working" is a request | `BridgePolicy(waiting_clip=...)` or `speaker=`: our audio, 12 s after the last sound |
 | Spoken yes and no, stop words and recovery phrases in every language | The phrase tables exist for English only | `ToolRule(gate=...)`; in another language every spoken confirmation counts as a no (W111) |
 
 If every word must be approved before it is heard, use a pipeline of speech-to-text, text model and text-to-speech instead:

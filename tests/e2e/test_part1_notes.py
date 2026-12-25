@@ -21,7 +21,7 @@ from easyv2v.testing import (
     on_caller,
     on_tell,
 )
-from tests.e2e._kit1 import BIDI, LIVE, LIVE_1_1, talk
+from tests.e2e._kit1 import BIDI, DUPLEX, LIVE, LIVE_1_1, talk
 
 pytestmark = pytest.mark.virtual_time
 
@@ -143,7 +143,7 @@ async def test_acked_tell_ignored_ends_failed(like: str, tmp_path: Path) -> None
 
 # ---- T24 ----
 @pytest.mark.parametrize("muted", [False, True])
-@pytest.mark.parametrize("like", [LIVE, BIDI])
+@pytest.mark.parametrize("like", [LIVE, BIDI, DUPLEX])
 async def test_armed_hold_adds_at_most_hold_ms_once(like: str, muted: bool, tmp_path: Path) -> None:
     line = "The first thing to know is this. The second thing is that. And the third thing is all the rest of it."
     voice = ScriptedVoiceModel([on_caller().says(line).always()], like=like,

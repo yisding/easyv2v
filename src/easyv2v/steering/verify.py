@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 _UNACKED_S = 3.0                                    # an unacked channel: "handed over" this long after the write (5.5)
 _INTERJECTION_MS = 700                              # shorter speech that was heard whole does not use up a window
 _BEFORE_S = 10.0                                    # how far back "it had been said already" looks
+_NO_WORDS = "zq zq zq zq zq"                        # a check that this passes takes any speech at all
 _RANK = (Confidence.LOW, Confidence.MEDIUM, Confidence.HIGH)
 
 
@@ -67,6 +69,7 @@ class _Speech:
     confidence: Confidence = Confidence.HIGH
     ended: bool = False
     at: float = 0.0                                 # the last news about it
+    before_link: bool = False                       # it began on an earlier connection
     pieces: list[_Piece] = field(default_factory=list)
 
 
@@ -84,6 +87,7 @@ class _Watch:
     used: dict[int, float] = field(default_factory=dict)     # utterance -> when it ended
     unheard: str = ""                               # matching words the caller did not hear
     gap: str = ""
+    known: dict[int, int] = field(default_factory=dict)      # utterance under way at the placement -> its text by then
 
 
 class Verifier:
@@ -137,6 +141,9 @@ class Verifier:
         if expect is not None:
             watch.already_true = any(expect.match(said) for number, speech in self._speech.items()
                                      if (said := self._before(watch, speech, placed_at)))
+            if not self._times and expect.polarity == "must" and not expect.match(_NO_WORDS):
+                watch.known = {number: len(speech.heard + speech.unheard) for number, speech in self._speech.items()
+                               if not speech.ended and not speech.before_link}
         self._watches[receipt.id] = watch
         self._quiet.pop(receipt.id, None)                  # the open window looks for that itself
 
@@ -177,6 +184,11 @@ class Verifier:
         for watch in self._watches.values():
             if watch.expect is not None:
                 watch.gap = watch.gap or reason
+        if reason == "reconnect":                          # the next connection counts from 0: all of this was said before
+            for speech in self._speech.values():
+                speech.before_link = True
+                for piece in speech.pieces:
+                    piece.start_ms = -1
 
     def tick(self, now: float) -> tuple[Verdict, ...]:
         # windows that closed by time
@@ -233,7 +245,8 @@ class Verifier:
     def _compare(self, watch: _Watch, number: int, speech: _Speech, now: float) -> list[Verdict]:
         after = [piece for piece in speech.pieces if watch.placed_ms is not None and piece.start_ms >= watch.placed_ms]
         by_piece = self._by_piece(watch)
-        if by_piece and not after or not by_piece and speech.started_at < watch.placed_at:
+        joined = not by_piece and speech.started_at < watch.placed_at
+        if by_piece and not after or joined and number not in watch.known:
             return []                                      # nothing of it came after the placement
         found: list[Verdict] = []
         if by_piece:
@@ -242,9 +255,10 @@ class Verifier:
             everything = "".join(piece.text for piece in after)
             began = heard_at[0] if heard_at else None
         else:
-            heard_at, heard = [], speech.heard
-            everything = f"{speech.heard} {speech.unheard}"
-            began = speech.started_at if speech.heard or speech.ms else None
+            skip = watch.known[number] if joined else 0    # of an utterance under way only what came after counts
+            heard_at, heard = [], speech.heard[skip:]
+            everything = (speech.heard + speech.unheard)[skip:] if joined else f"{speech.heard} {speech.unheard}"
+            began = speech.started_at if (speech.heard or speech.ms) and not joined else None
         if began is not None and watch.opportunity is None:
             watch.opportunity = began
             watch.receipt._observe(opportunity=began)
@@ -255,7 +269,7 @@ class Verifier:
         if expect is not None and heard and expect.match(heard):
             kind = EvidenceKind.MATCH_HEARD if expect.polarity == "must" else EvidenceKind.VIOLATION
             effect = self._effect(expect, after, now) if by_piece else now
-            sure = Confidence.LOW if watch.vague else Confidence.HIGH if by_piece else Confidence.MEDIUM
+            sure = Confidence.LOW if watch.vague or joined else Confidence.HIGH if by_piece else Confidence.MEDIUM
             evidence = Evidence(kind, effect, heard.strip(), confidence=min(sure, speech.confidence, key=_RANK.index),
                                 already_true=watch.already_true)
             if not by_piece:
@@ -265,7 +279,7 @@ class Verifier:
         lost = everything.strip() != heard.strip()
         if expect is not None and lost and expect.match(everything):
             watch.unheard = everything.strip()
-        if speech.ended and number not in watch.used and (speech.ms >= _INTERJECTION_MS or lost):
+        if speech.ended and not joined and number not in watch.used and (speech.ms >= _INTERJECTION_MS or lost):
             watch.used[number] = speech.at
         return found
 
@@ -296,8 +310,9 @@ class Verifier:
             return False
         if watch.used:
             return True                                    # its transcript tail is still open
-        return any(not speech.ended for speech in self._speech.values() if speech.started_at >= watch.placed_at
-                   or (self._by_piece(watch) and any(piece.start_ms >= (watch.placed_ms or 0) for piece in speech.pieces)))
+        return any(not speech.ended for number, speech in self._speech.items() if speech.started_at >= watch.placed_at
+                   or (self._by_piece(watch) and any(piece.start_ms >= (watch.placed_ms or 0) for piece in speech.pieces))
+                   or len(speech.heard + speech.unheard) > watch.known.get(number, sys.maxsize))
 
     # ---- ending ----
     def _verdict(self, watch: _Watch, evidence: Evidence, effect: float | None = None) -> Verdict:

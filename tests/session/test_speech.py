@@ -23,7 +23,7 @@ from easyv2v.events import (
 )
 from easyv2v.models import protocol as p
 from easyv2v.playback.gate import ClaimKind
-from easyv2v.steering.directives import Say
+from easyv2v.steering.directives import Say, mentions
 from easyv2v.steering.receipts import ReceiptState
 from easyv2v.steering.stages import Stage
 from easyv2v.transports.protocol import KeyPressed
@@ -114,6 +114,24 @@ async def test_backchannel_that_goes_on_is_a_barge_in() -> None:
         await asyncio.sleep(0.2)
         call.caller.words("mm-hm")
         assert await call.until(lambda: "committed" in phases(call)) - started == pytest.approx(0.7, abs=0.03)
+
+
+async def test_a_short_hum_is_no_barge_in_while_the_detector_is_still_on() -> None:
+    async with calling(LIVE) as call:
+        call.voice.say(LONG)
+        await asyncio.sleep(2.0)
+        call.caller.starts()
+        until = call.now + 0.25
+        call.core.last_voiced = lambda: min(call.now, until)
+        await asyncio.sleep(0.45)                                     # the detector needs 200 ms of quiet to say so
+        assert phases(call) == ["ducked"]
+        call.caller.stops()
+        await asyncio.sleep(0.05)
+        assert phases(call) == ["ducked", "dismissed"]
+        call.caller.starts()                                          # and with a pause between words it is one
+        paused = call.now
+        call.core.last_voiced = lambda: call.now if call.now - paused > 0.4 else min(call.now, paused + 0.2)
+        assert await call.until(lambda: "committed" in phases(call)) - paused == pytest.approx(0.44, abs=0.04)
 
 
 async def test_noise_dismissed_after_barge_dismiss_ms() -> None:
@@ -310,6 +328,27 @@ async def test_silence_sends_constant_stop_order_and_reopens_after_its_ack() -> 
         assert not call.core.parts.player.gate.effective()
 
 
+async def test_no_note_about_lost_speech_when_nothing_was_heard() -> None:
+    async with calling(LIVE) as call:
+        call.voice.say(LONG)
+        await call.until(lambda: call.core.parts.player.producing)
+        await asyncio.sleep(0.1)
+        call.session.steer.silence("enough")
+        await asyncio.sleep(0.5)
+        call.voice.shut_up(at_once=True)
+        await asyncio.sleep(0.5)
+        call.voice.say("how can I help")
+        await asyncio.sleep(2.0)
+        assert not notes(call) and call.played == "how can I help"
+        call.session.steer.say(make_clip(NOTICE))                     # nor about a recording that never sounded
+        await asyncio.sleep(0.02)
+        call.session.steer.silence("enough")
+        await asyncio.sleep(0.5)
+        call.voice.say("how can I help")
+        await asyncio.sleep(2.0)
+        assert not notes(call)
+
+
 async def test_silence_without_text_channel_reopens_after_caller_speech() -> None:
     async with calling(DUPLEX) as call:
         call.voice.say("one two three")
@@ -380,7 +419,9 @@ async def test_correct_waits_for_ack_and_quiet_and_uses_correction_via() -> None
         receipt = call.session.steer.correct("We close at four on Fridays.")
         await asyncio.sleep(0.02)
         fix, = call.ops(p.RequestSpeech)
-        assert fix.interrupt and "The caller heard only" in fix.text and "close at four" in fix.text
+        assert fix.interrupt and "close at four" in fix.text
+        said, asked = fix.text.split("Say this to the caller", 1)      # the quote is ours, and nobody is to say it
+        assert 'The caller heard only: "we are' in said and "heard only" not in asked
         call.voice.say("sorry we close at four on fridays")
         await asyncio.sleep(3.5)
         assert receipt.state is ReceiptState.OBSERVED
@@ -650,6 +691,44 @@ async def test_late_transcripts_do_not_close_gate_in_balanced() -> None:
         call.link.feed(p.Transcript("assistant", LONG))
         await asyncio.sleep(4.0)
         assert not call.got(OutputClosed)
+
+
+async def test_a_burst_is_untranscribed_when_its_transcript_stops_growing() -> None:
+    for arrives, alarms in ((20, []), (6, ["rebase"])):
+        async with calling(BIDI, profile="strict") as call:
+            call.voice.transcribed = False
+            generation = call.voice.say(LONG, ms_per_word=450)        # 9 s of audio at once, and its text word by word
+            for word in LONG.split()[:arrives]:
+                call.link.feed(p.Transcript("assistant", f" {word}", generation=generation))
+                await asyncio.sleep(0.45)
+            await asyncio.sleep(4.0)
+            assert [event.action for event in call.got(SpeechUntranscribed)] == alarms
+
+
+async def test_a_burst_that_waits_behind_older_speech_is_not_untranscribed() -> None:
+    """The second reply arrives, 9 s of it at once, while the first is still played. Its text comes when it is heard."""
+    async with calling(BIDI, profile="strict") as call:
+        call.voice.transcribed = False
+        replies = [call.voice.say(LONG, ms_per_word=450)]
+        for number, word in enumerate(LONG.split() * 2):
+            call.link.feed(p.Transcript("assistant", f" {word}", generation=replies[number // 22]))
+            if number == 5:
+                replies.append(call.voice.say(LONG, ms_per_word=450))
+            await asyncio.sleep(0.45)
+        assert not call.got(SpeechUntranscribed)
+
+
+async def test_text_that_came_before_a_directive_is_no_evidence_for_it() -> None:
+    """No transcript times. "parking" has been transcribed and not yet counted as heard when the note leaves."""
+    async with calling(BIDI) as call:
+        call.voice.transcribed = False
+        generation = call.voice.say(LONG, ms_per_word=450)
+        await asyncio.sleep(1.0)
+        call.link.feed(p.Transcript("assistant", " parking is free", generation=generation))
+        await asyncio.sleep(0.05)
+        receipt = call.session.steer.note("The garage is full.", expect=mentions("parking"), when="now")
+        await asyncio.sleep(25.0)
+        assert receipt.timing.sent is not None and not receipt.proven
 
 
 async def test_every_claim_ends_by_its_deadline() -> None:

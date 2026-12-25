@@ -129,7 +129,5 @@ may still believe that it spoke. The caller hears the voice again when it begins
 - `gemini-live-1` has no channel for instructions during a call, so a guide travels as a fact.
 - Text that an agent, a tool or another model wrote is never sent as an instruction. A guide from `agent_director` therefore
   travels as a fact, which is weaker.
-- After speech was cut, the model is told how much of it was heard. On GPT-Live that note can fall into a silence and be read aloud.
-  The scripted voice does this after a `correct`.
 - One message to GPT-Live may hold about 250 words (E406). A rule is never split.
 - `await session.rebase()` is not a verb. It opens a new provider session and carries the conversation over.

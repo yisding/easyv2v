@@ -190,6 +190,10 @@ class Utterance:
     voiced: bool = False                                             # its first sound has arrived
     text_at: float | None = None                                     # when text arrived that `said` does not know
     checked: int = -1                                                # length of the text at the monitors' final check
+    shown: int = 0                                                   # length of the heard text the verifier has seen
+    judged: str = ""                                                 # the heard text recovery has looked at
+    held: bool = False                                               # it began while the hold was armed
+    unchecked_ms: float = 0.0                                        # ... and this much was released before it was checked
 
     @property
     def text(self) -> str:
@@ -201,7 +205,8 @@ class CallerWords:
     """The caller's words of one utterance, or of one turn."""
     started_at: float
     pieces: list[str] = field(default_factory=list)
-    ended_at: float = 0.0
+    ended_at: float = 0.0                                            # when the newest piece arrived
+    stopped: bool = False                                            # it began with a stop phrase, which has been acted on
 
     @property
     def text(self) -> str:
@@ -248,6 +253,7 @@ class Core:
         self._caller_turns: list[Turn] = []
         self._turn: CallerWords | None = None
         self._utterance: CallerWords | None = None
+        self._ended: CallerWords | None = None                       # the last utterance: a late piece still belongs to it
         self._voice_began: float | None = None                       # the caller's newest voice onset
         self._voice_used = True                                      # it already dates an utterance
         self._voiced_since_handoff = False
@@ -276,6 +282,7 @@ class Core:
         self._hold_counts = [0, 0, 0]
         self._added_hold_ms = 0.0
         self.received_ms: Callable[[], float] = lambda: 0.0          # caller audio since the start: the uplink's counter
+        self.last_voiced: Callable[[], float | None] = lambda: None  # when the last frame with caller speech arrived: the uplink's
         self._received = 0.0
         self._standby_ms = 0.0
         self.model_rate = 24_000                                     # samples per second of the model's output format
@@ -759,7 +766,7 @@ class Core:
         # A pause shorter than the gap between segments is not an end: the sentence goes on, with what it has said so far.
         onset = edge is Edge.ONSET and not utterance.voiced
         if onset:
-            utterance.voiced, utterance.began = True, now
+            utterance.voiced, utterance.began, utterance.held = True, now, parts.player.hold_armed
             utterance.generation = utterance.generation or ev.generation
         utterance.rx_ms += ms
         if onset and not fenced:
@@ -838,6 +845,7 @@ class Core:
                 self._watch(sent, now, ev.end_ms)
 
     def _watch(self, sent: _Sent, now: float, placed_ms: int | None) -> None:
+        self._judge_playing(now, anyway=True)                        # text that is here by now is no answer to this
         for receipt_id in sent.receipts:
             receipt = self.parts.receipts.get(receipt_id)
             if not receipt.settled:
@@ -890,8 +898,10 @@ class Core:
         self.call.on_caller_voice(speaking, now)
         if speaking:
             self._voice_began, self._voice_used, self._voiced_since_handoff = now, False, True
+            self._ended = None
             if self._reply is not None:
                 self._time_reply(cut_in=True)
+            self._added_hold_ms = 0.0                                # what was added so far belongs to an earlier reply
         else:
             self._last_voiced = last_voiced_at if last_voiced_at is not None else now
             self._unclocked = None                                   # nothing has been said to these words yet
@@ -908,7 +918,10 @@ class Core:
         if self._voice_began is not None and not self._voice_used:
             started, self._voice_used = self._voice_began, True      # the sound came before its transcript
         if self._utterance is None:
-            self._utterance = CallerWords(started)
+            ended, self._ended = self._ended, None
+            if ended is None or now - ended.ended_at >= parts.row.behaviour.transcript_tail_s.value:
+                ended = CallerWords(started)
+            self._utterance = ended
         if self._turn is None:
             self._turn = CallerWords(self._utterance.started_at)
         elif not self._utterance.pieces and not text[0].isspace():
@@ -916,7 +929,7 @@ class Core:
         piece = replace(ev, text=text)
         _add(self._utterance.pieces, piece)
         _add(self._turn.pieces, piece)
-        self._turn.ended_at = now
+        self._utterance.ended_at = self._turn.ended_at = now
         so_far, started = self._utterance.text, self._utterance.started_at
         small = words.is_backchannel(so_far, self.shell.language, voice_audible=parts.player.audible)
         parts.floor.caller_text(text, small, now, newest_segment=parts.player.segment, end_ms=ev.end_ms)
@@ -958,7 +971,7 @@ class Core:
     def _utterance_ended(self, now: float, *, late: bool = False) -> None:
         parts, said = self.parts, self._utterance
         if said is not None and said.pieces:                         # else its transcript is still on the way
-            self._utterance = None
+            self._utterance, self._ended = None, said if self._voice_began is not None else None
             final = Speech(said.text, "", "", parts.player.segment, True, 0, self._stage_name())
             self._apply(parts.oversight.on_caller_partial(final, self.view(), now), "monitor", now)
             if not parts.approvals.on_utterance_end(said.text, said.started_at, now):
@@ -1175,8 +1188,12 @@ class Core:
                utterance: Utterance | None = None) -> None:
         for action in actions:
             if isinstance(action, StopHeard):
-                self.emit(StopPhrase(text=action.text))
-                self.speech.silence("stop_phrase", now)
+                said = self._utterance or self._ended
+                if said is None or not said.stopped:                 # once per utterance, however many pieces it comes in
+                    self.emit(StopPhrase(text=action.text))
+                    self.speech.silence("stop_phrase", now)
+                if said is not None:
+                    said.stopped = True
                 self.parts.bridge.on_stop_phrase(action.text, now)
             elif isinstance(action, Block):
                 self._block(action, utterance, now)
@@ -1196,17 +1213,24 @@ class Core:
         if block.block_writes:
             self.parts.gateway.block_writes(owner, now + CORRECT_S)
         cut = self.speech.silence(owner, now, ttl_s=CORRECT_S if isinstance(block.then, Correct) else SILENCE_S)
-        text, escaped = "", 0.0
-        if utterance is not None:
-            text = utterance.text
-            before = len(text) - len(utterance.pieces[-1]) if utterance.pieces else 0
-            escaped = max(0.0, cut.heard.ms - utterance.rx_ms * before / len(text)) if cut is not None and text else 0.0
-        self.emit(MonitorTripped(monitor=name, text=text, escaped_ms=escaped))
+        self.emit(MonitorTripped(monitor=name, text=utterance.text if utterance is not None else "",
+                                 escaped_ms=self._escaped(utterance, now) if utterance is not None and cut is not None else 0.0))
         self.parts.oversight.tripped(name, now)
         if block.then is not None:
             receipt = self.issue(block.then)
             if block.block_writes and not receipt.settled:
                 self._writes_blocked[receipt.id] = owner
+
+    def _escaped(self, utterance: Utterance, now: float) -> float:
+        """How long the caller heard what a monitor refused: the newest piece of the transcript, as far as it was played."""
+        player, pieces = self.parts.player, utterance.pieces
+        ms = float(player.heard(utterance.segment).ms) if utterance.text else 0.0
+        if len(pieces) > 1 and self.parts.row.capabilities.transcript_times:
+            before = player.ledger.played_at(utterance.segment, len(pieces) - 2)
+            ms = min(ms, (now - before) * 1000) if before is not None else 0.0
+        elif ms:                                                     # without times: the text keeps pace with the playback
+            ms *= len(pieces[-1]) / len(utterance.text)
+        return min(ms, utterance.unchecked_ms) if utterance.held and player.hold_armed else ms
 
     # ---- stages and facts ----
     def on_commit(self, before: Stage | None, after: Stage, revision: int, by: str) -> Receipt | None:
@@ -1284,6 +1308,10 @@ class Core:
         for index, ms in enumerate((report.added_hold_ms, report.released_unchecked_ms, report.dropped_unchecked_ms)):
             self._hold_counts[index] += ms
         self._added_hold_ms += report.added_hold_ms
+        if report.released_unchecked_ms:
+            playing = next((item for item in self.utterances.values() if item.voiced and item.said is None), None)
+            if playing is not None:
+                playing.unchecked_ms += report.released_unchecked_ms
         if report.played_onset is not None:
             self._voice_heard(report.played_onset, now)
         self._tell_floor(now)
@@ -1292,6 +1320,7 @@ class Core:
         if report.clip_stalled is not None:
             self.speech.on_clip_stalled(report.clip_stalled, now)
         self.speech.on_tick(now)
+        self._judge_playing(now)
         self._judge(parts.verifier.tick(now), now)
         self._finish_heard(now)
         self.call.on_tick(now)
@@ -1312,6 +1341,15 @@ class Core:
                 self._hold_counts = [0, 0, 0]
                 self.emit(HoldChanged(armed=player.hold_armed, by="monitors", added_ms=float(added),
                                       released_unchecked_ms=float(released), dropped_unchecked_ms=float(dropped)))
+
+    def _judge_playing(self, now: float, *, anyway: bool = False) -> None:
+        """Words count from the moment they were played, not from the end of their utterance."""
+        for utterance in self.utterances.values():
+            if utterance.played_at is not None and utterance.said is None and utterance.pieces:
+                heard = self.parts.player.heard(utterance.segment)
+                if anyway or len(heard.text) > utterance.shown:
+                    utterance.shown = len(heard.text)
+                    self._judge(self.parts.verifier.utterance(utterance.segment, heard, utterance.began, False, now), now)
 
     def _voice_heard(self, segment: int, now: float) -> None:
         """The first sound of an utterance has reached the caller."""
@@ -1370,12 +1408,17 @@ class Core:
         if utterance.played_at is not None or heard.text:            # these two are about what was heard
             if first:
                 self.emit(AssistantStopped(segment=utterance.segment))
-            self.emit(AssistantSaid(text=heard.text, unheard=heard.unheard, interrupted=interrupted,
+            self.emit(AssistantSaid(text=heard.text.strip(), unheard=heard.unheard.strip(), interrupted=interrupted,
                                     confidence=str(heard.confidence), segment=utterance.segment, estimated=True))
         self._judge(parts.verifier.utterance(utterance.segment, heard, utterance.began, True, now), now)
         text = heard.text or utterance.text
         if text:
-            parts.recovery.on_voice_utterance(text, bool(heard.text), now)
+            told = utterance.judged                                  # late text comes back here: one claim is one event
+            if words.claim_phrase(told, self.shell.language) or words.promise_phrase(told, self.shell.language):
+                text = text[len(told):]
+            utterance.judged = max(told, heard.text, key=len)
+            began = utterance.played_at if utterance.played_at is not None else utterance.began
+            parts.recovery.on_voice_utterance(text, bool(heard.text), began)         # a promise answers the words before it
             self.call.on_assistant_said(heard.text, now)
         if first:
             self._triggers.append("assistant_turn")
@@ -1425,7 +1468,9 @@ class Core:
             parts.recovery.on_exchange_settled(self.view("caller_turn"), now)
             self._guards_due = True
             self.consider_hold()
-        if self._fresh and floor.turn == "committed":
+            if self._reply is None:
+                self._added_hold_ms = 0.0
+        if self._fresh and floor.turn == "committed" and not floor.model_speaking:    # its onset alone resolves nothing
             self._words_resolved()
         self._guards()
         while self._triggers:

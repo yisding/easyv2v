@@ -79,15 +79,15 @@ under "Integration decisions" at the end.
 ## Integration decisions
 
 Taken when the packages were first run together. From here on `SPEC.md` is edited in step with the frozen files:
-every change below that touches a contract block is in the specification too. "Planned" marks a change that is on
-a package's work list and lands with it; everything else is in the tree.
+every change below that touches a contract block is in the specification too.
 
 ### Contracts (frozen files)
 
-- `_clock.perf()`: real monotonic seconds, only for timing our own synchronous code. The 5 ms inline rule uses it (planned: stages, oversight).
-- `FloorState.voice_heard_at`: when the first voiced frame of the newest unfenced model segment was played; `voice_audible` also covers audio that is only about to play. Planned: `FloorTracker.voice_played(segment, now)` fills it, the session calls it at every played onset.
+- `_clock.perf()`: real monotonic seconds, only for timing our own synchronous code. The 5 ms inline rule uses it (stages, oversight).
+- `FloorState.voice_heard_at`: when the first voiced frame of the newest unfenced model segment was played; `voice_audible` also covers audio that is only about to play. `FloorTracker.voice_played(segment, now)` fills it, the session calls it at every played onset.
 - `FloorState.caller_rev` rises once per non-backchannel transcript fragment (6.1, 6.2), not per utterance.
 - `ActionRecord.arguments`: the arguments as admitted, for "Already done by an earlier attempt" (5.10).
+- `prompts/text.correction(tag, heard, text)`: the fix of a `correct` where the model is told in the same message what was heard (6.5 step 5). Added to the block of 5.10.
 - `BrainTask.addendum`: "" means the built-in voice addendum, None none, any other text replaces it. The bridge fills it from `BridgePolicy.agent_addendum`.
 - `BrainInfo.notes`: startup warnings of an agent adapter, each `"W105: <message>"`. An adapter does not print them; the session and `check()` show each once.
 - A brain that runs ToolSpecs itself may carry the attribute `tool_specs`; the session and the app take each spec's rule unless `tool_rules=` names the tool. The specs are not declared to the voice model.
@@ -97,7 +97,21 @@ a package's work list and lands with it; everything else is in the tree.
 - `Runtime.submit()` returns True for "accepted": inside a step the op is written after the step's playback effects.
 - `brains/_shared.py` is a new private module for what the three framework adapters share (section 4, section 11, import rules).
 - Tests: `tests/conftest.py` removes proxy variables as well as provider keys; `StubLink.ack` does nothing on an ended link; `tests/foundation/test_readiness.py` no longer expects stubs.
-- Planned, each with its one-line change of the specification: `Player.on_transcript()` returns the segment the piece was put in; `DirectorLike` admits a director class (one object per call); warning `W111` for a session language without a phrase table.
+- `Player.on_transcript()` returns the segment the piece was put in; `DirectorLike` admits a director class (one object per call); warning `W111` for a session language without a phrase table.
+
+### Clarified in the specification when the end-to-end tests first ran
+
+No signature changed. Each is written into the section named.
+
+- 5.4: on BURST and AHEAD rows a held frame leaves at `arrival + hold_ms`, always, so an armed hold is one delay and not many.
+- 5.4: an earlier playing of a clip proves nothing about the next playing of the same clip.
+- 5.5: on rows without transcript times an utterance that was under way counts only with text that came after the placement, at LOW confidence.
+- 6.4: the waiting clip is exempt from rule 2; the fix of a `correct` leaves after the notes; an answer also waits while the caller is talking.
+- 6.5: the alarm for untranscribed speech on BURST rows. Speech that waits behind older speech is not untranscribed.
+- 6.8: a hand-off after the question has closed is still the reply, while the caller has said nothing new.
+- 6.9: the turns of the meantime follow as an ordinary note, under the rules of 6.4.
+- 3.1: in a line that was under way when the answer left ("Let me check that. Friday is free."), the answer clock ends at the first words after the answer had left.
+- 9: the sample of the demo is the real output.
 
 ### Leaves (errors, text, tools, view, socket)
 
@@ -115,7 +129,7 @@ a package's work list and lands with it; everything else is in the tree.
 - `PlaybackLedger` keeps the constructor of 5.4; the player sets the sample rate through the private `_count_at(rate)`. `PlaybackLedger.fates()`, `Caller.hangs_up()`, `MemoryTransport(decoder=, faults=, network_ms=)`, `BrowserTransport(socket)` and `TwilioTransport(socket, stream_id, *, caller_id=None)` are part of the surface. The socket transports do not touch the socket in their constructors.
 - `PlayedText` confidence is MEDIUM when both the anchor and caller silence are missing; LOW only for the listed reasons and for text on rows without times or ids that may belong to the fenced sentence before it.
 - `player.cut()` and `close()` also end a playing clip; after `clip_done` the EXCLUSIVE claim stays until released or expired. The hold counts from when a frame is due to play. `play_clip` raises E404 or E103 before anything is stopped.
-- An OFFSET edge comes only from `on_audio` and `on_generation_ended`; when frames just stop, `producing` turns false after 250 ms. Planned: the session ends the player's open generation when the link is lost, and passes caller transcripts to the player.
+- An OFFSET edge comes only from `on_audio` and `on_generation_ended`; when frames just stop, `producing` turns false after 250 ms. The session ends the player's open generation when the link is lost, and passes caller transcripts to the player.
 - `serve()` raises E204 for a non-loopback host without `token=` in every mode. `Caller.quiet(for_s=)` is caller silence; `says()` without `over=True` first waits for 300 ms without the voice.
 
 ### Steering, prompts, oversight
@@ -126,21 +140,21 @@ a package's work list and lands with it; everything else is in the tree.
 - `Profile.hold == "always"` holds with no hold monitor. Monitor directives carry no `based_on`. `truth()` uses the sentences of 3.6.
 - `store.state_card()` returns the card without `[app {tag} state] `; `lower()` or the link adds it.
 - `lower()` sets `AnswerWork.is_error` from the truth-table prefix; `AnswerLine` has no such field.
-- gemini-live-1 keeps `replace_tools` supported because tools travel inside `ReplaceInstructions`; a standalone `ReplaceTools` is E402 there (7.4). Planned: the planner stops emitting it on a row that replaces instructions.
-- A stage refusal already ends in "It has NOT run."; planned: `denied()` adds no second closing sentence (5.7).
-- Planned: `Steering.issue` lets a directive with a `work_id` pass while closed; `FloorTracker.work_answered()` ends an owed acknowledgement when the session itself answers that hand-off.
+- gemini-live-1 keeps `replace_tools` supported because tools travel inside `ReplaceInstructions`; a standalone `ReplaceTools` is E402 there (7.4). The planner does not emit it on a row that replaces instructions.
+- A stage refusal already ends in "It has NOT run."; `denied()` adds no second closing sentence (5.7).
+- `Steering.issue` lets a directive with a `work_id` pass while closed; `FloorTracker.work_answered()` ends an owed acknowledgement when the session itself answers that hand-off.
 - Surface beyond the class listings: `ReceiptBook.waiting_for / in_force / on_withdraw / on_change`, `Verifier.allows`, `DirectiveStore.holds()`, `StageMachine.view_now / on_problem / off_loop`, `Steering.closed`, `Oversight.blocked_by / passed() / hold_stages`, the private `Receipt._observe`.
 
 ### Bridge and agents
 
-- A by-ear answer (a batch, or a voice-tool result, which have no receipt) is HEARD only after a played onset later than the last quiet moment after it was sent (planned, with `voice_heard_at`).
+- A by-ear answer (a batch, or a voice-tool result, which have no receipt) is HEARD only after a played onset later than the last quiet moment after it was sent (`voice_heard_at`).
 - A failed or unknown write is not run again for the same arguments in the same task. At the 3 s cap of the commit guard a plain write proceeds and an irreversible tool is denied. `after_heard` clips lock `any_stage` tools too. A tool with `ends_call` ends the call after success.
 - A question with `timeout_s == 20.0` uses `BridgePolicy.question_timeout_s`. `revise()` on an ended task reopens it as SETTLING.
 - On function-call rows, after LOST, or on a new link, the re-offer sends the fenced answer again; `ReofferLine` is used only on delegation rows on the same link. Receipts travel as `AnswerWork(form="receipt")` with the JSON of `receipt_object()`.
 - Overlapping voice-tool calls share one task. A second hand-off with no new words while an answer is held is closed with the "revised" sentence and the answer leaves on the older id. Each id is closed exactly once.
 - A claim with no completed write behind it is unbacked, also in the agent's own answer (5.1).
 - The default status label is `running <tool>`. `ScriptedBrain` goes on after a refused `Call`.
-- `ToolControl.ABORT`: admission is one step without waiting. Planned: a synchronous gate, confirm function or approver decides inline; whatever still waits is refused and ends the run.
+- `ToolControl.ABORT`: admission is one step without waiting. A synchronous gate or confirm function decides inline, also in an asynchronous node or a ToolNode (the private `Gateway._admit_now`); whatever still waits, an approver included, is refused and ends the run.
 - `allow_ungated=` names are left out of `BrainInfo.ungated`. `question=` of `LangGraph()` may return a `Question`. `stateless()` uses the private `_windowed(turns)` of a built brain.
 - Surface beyond the class listings: `Gateway.ask(task_id, revision, question, *, tool=None, arguments=None)`, `Approvals.on_asking`, `TaskLedger.set_request`, the mutable `revision` of `for_task()`, the attributes `Bridge.patience / language / to_loop`, `Results.language`, `RequestBuilder.stages / language`.
 
@@ -150,8 +164,8 @@ a package's work list and lands with it; everything else is in the tree.
 - The session keeps `Session._journal`, `_hooks` and the overridable `_parts()`; it sets `journal.clock` and `journal.fences`, gives the uplink `deaf=`, and calls `Results.on_floor` and `gateway.on_floor` after every input. `LinkPort` has `fenced_ms`.
 - Journal names beyond the first list of 5.15 (`setup`, `usage`, `wire_out`, `wire_in`, `unsent`, `stale_conn`, `late_words`, `answered_by_voice`, `status_reoffered`, `handler_failed`, `internal`) are now listed there.
 - `assistant_started` is journaled when the first voiced frame is played. `hold_changed` milliseconds are increments.
-- A greeting counts as observed when anything is said in its window; planned: its word count follows a short greeting.
-- Planned: on a later connection, rows with an app role get the state card and "Do not greet. Say nothing until the caller speaks or a result arrives." as the last seed message (6.9, 7.3); other rows keep them in the instructions. `report_from()` applies `answer_told` records. The session language goes into every setup. Startup clips are checked against the transport's formats.
+- A greeting counts as observed when anything is said in its window; its word count follows a short greeting.
+- On a later connection, rows with an app role get the state card and "Do not greet. Say nothing until the caller speaks or a result arrives." as the last seed message (6.9, 7.3); other rows keep them in the instructions. `report_from()` applies `answer_told` records. The session language goes into every setup. Startup clips are checked against the transport's formats.
 - An op for a link that is closing is dropped and journaled `unsent`.
 
 ### Models and probes
@@ -165,7 +179,7 @@ a package's work list and lands with it; everything else is in the tree.
 
 ### Test kit and app
 
-- `rehearse()` uses the transport of its own `Caller`; planned: without a journal path of the app it writes the journal to a temporary directory that is removed when the rehearsal ends.
+- `rehearse()` uses the transport of its own `Caller`; without a journal path of the app it writes the journal to a temporary directory that is removed when the rehearsal ends.
 - `acts=` takes `unprompted_via`, `untrusted_unprompted_via`, `correction_via`, `greeting_via`, `stage_via`, `rule_cuts_speech`. `yield_ms` applies in full only with the quirk `yields_slowly`. `obedience=0.0` still speaks the answer to its own hand-off.
 - The `assert_every_*` functions pass when there was nothing to check; `assert_receipt` and `assert_tool_ran` compare exact counts. `run_scenario` rates are `missed_handoffs`, `unheard_answers`, `false_claims`, `forced_sends`.
 - `VoiceApp()` itself raises only E101, E102, E106, E111 and E112; everything else is raised by `session()`, `run()` and `serve()` and listed by `check()`. `VoiceApp._options` holds the options as given.
@@ -191,6 +205,7 @@ the evidence.
 
 ### Tools and agents
 
+- An adapter of your own that uses `admit()` and `finished()` without `run()` gets no protection against two equal calls in one step: both are allowed.
 - An agent whose framework can only be stopped (LangGraph and LangChain graphs under the tripwire) cannot wait: a write within 700 ms of caller speech, an asynchronous gate, a spoken confirmation or an approver that waits is refused, and the refusal ends the run. Inside such a tool there is no `ToolCall`, so no idempotency key.
 - Approvals by keypad and approvals on an open speaker (`echo="open"`) are not supported.
 - A synchronous tool, gate, guard or check that was cancelled or timed out keeps running in its thread; its result is dropped.
@@ -202,6 +217,11 @@ the evidence.
 
 - Whether caller words came after a hand-off is decided by arrival time; provider transcript times are not used for it (`Bridge.to_loop` is not supplied).
 - On the duplex row late text of a fenced sentence can be credited to the next one: one word at LOW confidence in about 1 of 3,000 stress calls. A stale progress report can under-claim heard text by up to 100 ms. When frames are lost inside a segment the count of heard words holds but the words may differ.
+- On rows without transcript times (both Gemini models), text is placed by its arrival. Late words of a speech that was silenced before any of its text had come can be credited to the next speech. When the text lags by more than the pause between two speeches, words that were heard can be reported as unheard.
+- `MonitorTripped.escaped_ms` of an asynchronous monitor covers only the newest piece of text, so it can be too low. What the caller heard is in the report.
+- `DeadAir.seconds` starts when our voice detection noticed the silence. The report uses the exact edges, so the two can differ by about 0.3 s.
+- `AudioGap` is reserved and never emitted.
+- `scripted/turn-based` does not keep two requests to speak apart: a `tell` in the same moment as the greeting may count as sent twice, although the caller hears it once.
 - `EnergyVad` can report a false offset for quiet speech without dips.
 - A note or an untrusted guide issued on a quiet GPT-Live line waits for the next activity. On Bidi with `stage_via="none"` new tools reach the model with the next instruction update.
 - `CallerTurn` (manual turns) is never requested.
@@ -213,6 +233,6 @@ the evidence.
 
 - An unauthenticated socket can hold a call slot for up to 10 s. Per-call bookkeeping is not trimmed during a call.
 - `check()` and `easyv2v doctor` validate against the local transport only; option errors of `serve()` appear after the banner.
-- The live console prints a silence when it ends and has no "holding the answer" line. `easyv2v docs` lists documents that are not written yet.
+- The live console prints a silence when it ends and has no "holding the answer" line.
 - `rehearse()` sets the running loop through a private asyncio function; nested rehearsals are unsupported. `vox.decode` joins a repeated word across two utterances unless the encoder alternates.
 - The fake servers treat a `silence` trigger like `at`, and their transcript timing is more exact than a provider's. Some checkers of the random interleavings test have no self-test.

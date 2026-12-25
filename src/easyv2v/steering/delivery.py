@@ -38,7 +38,9 @@ class Release:
 _RULES = frozenset({Kind.GUIDE, Kind.STAGE})
 _SPOKEN = frozenset({Kind.TELL, Kind.QUESTION, Kind.ANSWER, Kind.STATUS, Kind.GREETING, Kind.SAY})
 _PRIORITY = {Kind.QUESTION: 0, Kind.ANSWER: 1, Kind.SAY: 2, Kind.TELL: 2, Kind.GREETING: 3, Kind.STATUS: 4}
-_FIRST = frozenset({Kind.STOP, Kind.SILENCE, Kind.CORRECT})                      # steps of the silence and correct sequences
+_FIRST = frozenset({Kind.STOP, Kind.SILENCE})
+_STEPS = _FIRST | {Kind.CORRECT}                                                 # of the silence and correct sequences
+_ANSWER_CAP_S = 5.0                                 # rule 8 also has a limit where the slot of the row has none
 _WAITS = {Floor.CALLER: "caller talking", Floor.UNDECIDED: "turn undecided", Floor.VOICE: "voice speaking",
           Floor.WORKING: "work running", Floor.QUIET: "quiet line"}
 
@@ -58,7 +60,9 @@ class _Held:
     @property
     def cap_s(self) -> float | None:
         wanted = self.item.directive.max_wait_s
-        return wanted if wanted is not None or self.slot is None else self.slot.cap_s
+        if wanted is not None or self.slot is None:
+            return wanted
+        return _ANSWER_CAP_S if self.slot.cap_s is None and self.item.kind is Kind.ANSWER else self.slot.cap_s
 
     def capped(self, now: float) -> bool:
         return self.cap_s is not None and now - self.since >= self.cap_s - 1e-9
@@ -102,7 +106,7 @@ class Delivery:
 
     def fresh_words(self, task_id: str, on: bool) -> None:
         # the caller said something new for this task: hold its answer
-        """It ends by itself when the turn commits or the caller has settled."""
+        """It ends by itself when the turn commits or the caller has settled, and the voice is not speaking."""
         (self._fresh.add if on else self._fresh.discard)(task_id)
 
     def replaced(self, now: float) -> None:
@@ -113,6 +117,7 @@ class Delivery:
         self._settle_waits(floor, now)
         ready = [held for held in self._held if self._ready(held, floor, now)]
         out = [[held] for held in ready if held.item.kind in _FIRST]
+        correct = [[held] for held in ready if held.item.kind is Kind.CORRECT]   # asks to speak: after the notes (rule 4)
         notes = [held for held in ready if held.item.kind is Kind.NOTE]
         rules = [held for held in ready if held.item.kind in _RULES]
         stage = [held for held in rules if held.item.plan.route in (Route.REPLACE, Route.LOCAL)]
@@ -122,7 +127,7 @@ class Delivery:
         # the text a replacement brings must not be overtaken by a request to speak (rule 9)
         spoken = [] if any(held.item.plan.route is Route.REPLACE for held in stage) and self._after_replace_s else (
             self._one_line(ready))
-        leaving = [*_flat(out), *notes, *rules, *spoken]
+        leaving = [*_flat(out), *_flat(correct), *notes, *rules, *spoken]
         if (any(held.item.plan.route not in (Route.CLIP, Route.LOCAL) for held in leaving)
                 and floor.floor not in (Floor.CALLER, Floor.UNDECIDED) and not floor.ack_owed):
             riding = [held for held in self._held if held.riding]
@@ -133,12 +138,12 @@ class Delivery:
             work_id = spoken[0].item.directive.work_id
             spoken = [*(held for held in self._held if held.item.plan.route is Route.OPEN_CALL
                         and held.item.directive.work_id == work_id), *spoken]
-        elif self._unordered and spoken and spoken[0].item.plan.route is Route.SPEECH and (notes or facts):
-            spoken, notes, facts = [*notes, *facts, *spoken], [], []             # one message, or they could be reordered
+        elif self._unordered and (line := correct[0] if correct else spoken) and line[0].item.plan.route is Route.SPEECH:
+            line[:0], notes, facts = [*notes, *facts], [], []                    # one message, or they could be reordered
         for group in (notes, stage, merged, facts):
             out += [part for part in ([held for held in group if not held.forced], [held for held in group if held.forced])
                     if part]
-        out += [spoken] if spoken else []
+        out += [group for group in (*correct, spoken) if group]
         released = _flat(out)
         self._held = [held for held in self._held if not any(held is gone for gone in released)]
         for held in self._held:
@@ -192,7 +197,7 @@ class Delivery:
         passed, which some of the rules respect."""
         item, kind = held.item, held.item.kind
         d, route = item.directive, item.plan.route
-        if kind in _FIRST:
+        if kind in _STEPS:
             return ""                                      # a step of the sequence that owns the claim
         clip = route is Route.CLIP
         # 7: nothing is asked to speak into a closed gate, and two recordings never overlap
@@ -206,12 +211,16 @@ class Delivery:
         if floor.ack_owed and not (bound and d.work_id == floor.ack_owed_for) and not (
                 capped and (kind in _RULES or clip)):
             return "acknowledgement owed"
-        # 2: one prompt to speak at a time
-        if floor.speech_owed and (kind in _SPOKEN or kind in _RULES) and not bound and not (clip and capped):
+        # 2: one prompt to speak at a time. The waiting clip bounds the silence, so it does not wait for speech
+        waiting_clip = clip and d.source == "runtime" and d.key == "waiting"
+        if floor.speech_owed and (kind in _SPOKEN or kind in _RULES) and not bound and not (clip and capped or waiting_clip):
             return "speech owed"
-        # 8: an answer that the caller's newest words may have made stale
-        if kind is Kind.ANSWER and d.task_id in self._fresh and not capped:
-            return "new caller words"
+        # 8: an answer that the caller's newest words may have made stale; while the caller talks they may still be unknown
+        if kind is Kind.ANSWER and not capped:
+            if d.task_id in self._fresh:
+                return "new caller words"
+            if floor.floor is Floor.CALLER:
+                return _WAITS[Floor.CALLER]
         # 9: a request must not be answered under the old instructions
         if kind in _SPOKEN and not clip and self._replaced_at is not None:
             return "instructions just replaced"
@@ -220,7 +229,8 @@ class Delivery:
     def _settle_waits(self, floor: FloorState, now: float) -> None:
         """End the two waits that end by themselves: fresh caller words, and a replacement that is still on its way."""
         quiet = min(floor.caller_quiet_s, floor.since_caller_text_s)
-        if floor.turn in ("committed", "settled") or (not floor.caller_talking and quiet >= self._reply_grace_s):
+        if not floor.model_speaking and (                  # "let me check that" may still end in a hand-off for the words
+                floor.turn in ("committed", "settled") or (not floor.caller_talking and quiet >= self._reply_grace_s)):
             self._fresh.clear()
         if self._replaced_at is not None:
             self._busy_since_replace |= floor.model_idle is False

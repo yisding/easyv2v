@@ -249,3 +249,34 @@ async def test_fillers_and_repeats_do_not_hide_a_stop(said: str, stops: bool) ->
     rig.say(said)
     await rig.advance(0.5)
     assert (rig.task().status is TaskStatus.STOPPED) is stops
+
+
+async def test_the_wait_after_a_stop_counts_from_the_end_of_the_sound() -> None:
+    """The transcript of "stop" comes 300 ms after the caller fell silent; the turn settles later still."""
+    for ended in (True, False):
+        rig = Rig()
+        await rig.running()
+        await rig.advance(1.0)
+        rig.say("stop", end=False)
+        rig.floor(Floor.UNDECIDED, caller_quiet_s=0.3)
+        rig.bridge.on_stop_phrase("stop", rig.now)
+        if ended:
+            rig.end_utterance("stop", rig.now)
+        await rig.advance(0.08)
+        assert rig.task().status is TaskStatus.RUNNING
+        await rig.advance(0.04)
+        assert rig.task().status is TaskStatus.STOPPED
+
+
+async def test_a_late_piece_belongs_to_the_utterance_that_began_with_stop() -> None:
+    for tail, stops in ((" please", True), (" by the shop", False)):
+        rig = Rig()
+        await rig.running()
+        at = rig.now
+        rig.bridge.on_stop_phrase("stop", at)
+        rig.say("stop", started_at=at)
+        await rig.advance(0.2)
+        rig.say(tail, started_at=at, grow=True, end=False)
+        rig.end_utterance("stop" + tail, at)
+        await rig.advance(0.5)
+        assert (rig.task().status is TaskStatus.STOPPED) is stops

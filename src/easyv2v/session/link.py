@@ -33,11 +33,11 @@ from easyv2v.prompts import text as wrappers
 from easyv2v.prompts.voice import compose
 from easyv2v.session.ports import FromModel, LinkChanged
 from easyv2v.steering.delivery import Pending
-from easyv2v.steering.directives import IdleLine, Kind, ReofferLine, StateCard, kind_of
-from easyv2v.steering.receipts import Evidence, EvidenceKind, ReceiptState
+from easyv2v.steering.directives import HeardNote, IdleLine, Kind, ReofferLine, StateCard, kind_of
+from easyv2v.steering.receipts import Evidence, EvidenceKind, ReceiptState, Route
 from easyv2v.steering.store import card_tag
 from easyv2v.text import estimate_tokens
-from easyv2v.types import Strength
+from easyv2v.types import Floor, Strength
 
 if TYPE_CHECKING:
     from easyv2v.models.capabilities import Channel
@@ -57,7 +57,7 @@ REBASE_WAIT_S = 10.0                             # rebase() waits this long for 
 SAME_ID_S = 60.0                                 # an interaction can be joined again for this long
 QUIET_S = 0.3                                    # a switch point needs both sides quiet this long
 COMPACTED = 0.2                                  # usage_ratio fell by this much: the provider compacted its context
-_CATCH_UP_TOKENS = 400
+_CATCH_UP, _CATCH_UP_TOKENS = "catch_up", 400        # the key of the note, and its size with its wrapper
 
 NO_GREETING = "Do not greet. Say nothing until the caller speaks or a result arrives."
 LINE_DROPPED = "The line dropped for a moment; the caller's last words may be missing."
@@ -445,6 +445,7 @@ class LinkSupervisor:
         if self._caps.reports_idle:                      # what the old session was busy with is over
             self._parts.floor.model_idle(True, now)
         self._parts.bridge.on_link_replaced(now)
+        self._settle_held(now)
         self._catch_up(slot, now)
         how: Literal["resume", "reseed", "rollover", "rebase"] = (
             "resume" if slot.resumed else planned.how if planned is not None else "reseed")
@@ -467,10 +468,14 @@ class LinkSupervisor:
                 self._runtime.submit(ReplaceTools(self._runtime.new_id("op_"), desired.tools))
         if not self._sends(self._caps.append_fact):
             return
-        since = _newest(desired.heard[slot.heard:], None, _CATCH_UP_TOKENS)
+        head = wrappers.note(self._runtime.tag, ["Said since your history was taken:"])
+        since = _newest(desired.heard[slot.heard:], None, _CATCH_UP_TOKENS - estimate_tokens(head))
         if since:
-            said = "Said since your history was taken: " + " ".join(_line(turn) for turn in since)
-            self._runtime.submit(AppendFact(self._runtime.new_id("op_"), wrappers.note(self._runtime.tag, [said])))
+            text, notes = " ".join([head, *map(_line, since)]), self._behaviour.note_slot.value
+            if notes is not None and Floor.QUIET in notes.hold_in:       # on a quiet line it would be read out (6.4)
+                self._runtime.issue(HeardNote(text, key=_CATCH_UP, lifetime="once", source="runtime"))
+            else:
+                self._runtime.submit(AppendFact(self._runtime.new_id("op_"), text))
         if not slot.resumed and slot.shape != _shape(desired):
             self._runtime.issue(self._state_card(desired))
 
@@ -494,6 +499,16 @@ class LinkSupervisor:
                     receipts.close(receipt.id, ReceiptState.LOST, "the connection was lost and this had its second try", now)
         self._parts.verifier.gap("reconnect", now)
 
+    def _settle_held(self, now: float) -> None:
+        """What still waits when a new session is installed: it must not name a hand-off of the old one, and the new
+        session's history holds what an earlier catch-up note was to say."""
+        for item in self._parts.delivery.pending:
+            receipt = self._parts.receipts.get(item.receipt_id)
+            if item.directive.key == _CATCH_UP:
+                receipt.withdraw("a newer session has these turns in its history")
+            elif item.directive.work_id is not None:
+                self._offer_again(receipt, now, item)
+
     def _second_try(self, receipt: Receipt) -> bool:
         """For an answer the requeue is its second offer, so one that was offered twice is not sent again."""
         directive = receipt.directive
@@ -504,12 +519,18 @@ class LinkSupervisor:
             return task is None or task.offers < 2
         return True
 
-    def _offer_again(self, receipt: Receipt, now: float) -> None:
+    def _offer_again(self, receipt: Receipt, now: float, held: Pending | None = None) -> None:
         """The same receipt. Its provider id died with the link, so it is planned again without one."""
-        receipt.directive = replace(receipt.directive, work_id=None, work_name=None)
-        receipt.plan = self._parts.steering.plan(receipt.directive)
-        self._parts.delivery.offer(Pending(receipt.id, receipt.directive, receipt.plan, kind_of(receipt.directive), now,
-                                           self._desired().stage_rev))
+        directive = replace(receipt.directive, work_id=None, work_name=None)
+        plan = self._parts.steering.plan(directive)
+        if plan.route in (Route.REFUSED, Route.CLIP):        # its owner decides: through speaker=, or not at all
+            self._parts.delivery.withdraw(receipt.id)
+            self._parts.receipts.close(receipt.id, ReceiptState.REFUSED, "the call it answers died with the connection, and "
+                                       "this voice model takes no text without one", now)
+            return
+        receipt.directive, receipt.plan = directive, plan
+        item = held or Pending(receipt.id, directive, plan, kind_of(directive), now, self._desired().stage_rev)
+        self._parts.delivery.offer(replace(item, directive=directive, plan=plan))
 
     # ---- losing ----
     def _on_lost(self, slot: _Slot, ev: Disconnected, now: float) -> None:
@@ -724,7 +745,7 @@ def _shape(desired: DesiredState) -> object:
 
 def _line(turn: Turn) -> str:
     who = "Caller" if turn.who == "caller" else "You"
-    return f"{who}: {turn.text}" + (" [interrupted]" if turn.interrupted and turn.who != "caller" else "")
+    return f"{who}: {turn.text.strip()}" + (" [interrupted]" if turn.interrupted and turn.who != "caller" else "")
 
 
 def _newest(turns: Sequence[Turn], most: int | None, max_tokens: int | None) -> tuple[Turn, ...]:

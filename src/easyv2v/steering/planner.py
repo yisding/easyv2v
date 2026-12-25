@@ -360,6 +360,8 @@ def _render(d: Directive, route: Route, row: ModelRow, tag: str, rid: str, stage
         return _wrap.guide_rule(tag, text) if route is Route.RULE else _wrap.guide_fact(tag, text)
     if isinstance(d, Say):
         return _wrap.verbatim(tag, text)
+    if isinstance(d, Correct) and d.trusted and text.startswith(f"[app {tag}]"):
+        return text                                        # the session has quoted before it what the caller heard
     if route is Route.RULE:
         return _wrap.tell_rule(tag, text)
     if wrapped and not d.trusted:                          # the carrier shares the caller's role: fence it as data

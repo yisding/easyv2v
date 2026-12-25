@@ -69,6 +69,12 @@ class Uplink:
     def backlog_ms(self) -> int:
         return len(self._backlog) * FRAME_MS
 
+    @property
+    def last_voiced_at(self) -> float | None:
+        """When the last frame with speech arrived, for the detector in use; the edge at its end comes 200 ms later. None
+        before any speech, and when it is more than 5 s ago."""
+        return self._arrival(self._detector().last_voiced_frame)
+
     def on_audio(self, pcm: bytes, now: float) -> None:
         """Caller audio, in the transport's input format, in chunks of any size."""
         data = self._partial + pcm
@@ -131,15 +137,17 @@ class Uplink:
         self._heard_at.append(now)
         self._fed += 1
         self._hears[0] = self._after(self._vad.feed(frame), self._hears[0])
-        active, detector = 0, self._vad
         if self._raised is not None:
             self._hears[1] = self._after(self._raised.feed(frame), self._hears[1])
-            if self._voice_audible():
-                active, detector = 1, self._raised
-        if self._hears[active] != self._speaking:
-            self._speaking = self._hears[active]
+        detector = self._detector()
+        hears = self._hears[detector is self._raised]
+        if hears != self._speaking:
+            self._speaking = hears
             self._post(CallerVoice(at=now, speaking=self._speaking, last_voiced_at=self._arrival(detector.last_voiced_frame)))
         return detector.last_voiced_frame == self._fed - 1
+
+    def _detector(self) -> EnergyVad:
+        return self._raised if self._raised is not None and self._voice_audible() else self._vad
 
     @staticmethod
     def _after(edge: bool | None, before: bool) -> bool:

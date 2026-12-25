@@ -160,10 +160,11 @@ class Bridge:
         self._claimed_at = float("-inf")
         self._new_text = ""                                # the fragments since the newest request
         self._piece_at = self._words_at = float("-inf")    # the newest fragment: when it was spoken, when it came
-        self._utterance = ""
+        self._utterance, self._utterance_from = "", float("-inf")
         self._stopping = False                             # a partial began with a stop phrase
         self._asked_until = float("-inf")                  # when the last question to the caller was closed
         self._replied: _Replied | None = None              # the task whose question took the last caller words
+        self._taken_over: tuple[str, float] | None = None  # the task that recovery gave the last caller words to, and when
         self._question_at: tuple[str, float] | None = None         # the agent's last answer asked something: task, time
         approvals.on_asking = self._on_asking
 
@@ -190,8 +191,9 @@ class Bridge:
             self._no_agent(ev)
             return
         self._decide_second(now)                           # the one before it waits no longer
-        self._claim(now)
         job, asking = self._current(), self._approvals.open_question is not None
+        if not (asking and words.correction_marker(self._runtime.view().last_caller, self.language)):
+            self._claim(now)                               # else recovery revises the task when the caller has settled
         if asking and job is not None:
             self._adopt(job, ev)
         elif job is None:
@@ -201,6 +203,7 @@ class Bridge:
             self._adopt(job, ev)
             job.phase = "settling"
             job.arrived, job.spoken_at = now, self._spoken_at(ev)
+            self._results._begin(job.id, now)
             job.provider_request = ev.request or job.provider_request
             self._settle(job, now)
         elif self._words > self._built:
@@ -246,9 +249,9 @@ class Bridge:
         self._runtime.emit(HandoffAdopted(task_id=job.id, provider_id=ev.work_id, cause=job.id))
 
     def _repeats_the_last(self, ev: WorkCall, now: float) -> bool:
-        """The same function call again, or the reply to a question handed over, after the task has ended and with no new
-        caller words: nothing runs twice."""
-        last = self._reply_task(now) or self._same_request(ev)
+        """The same function call again, the reply to a question, or words that recovery already gave to a task, handed over
+        after the task has ended and with no new caller words: nothing runs twice."""
+        last = self._reply_task(now) or self._same_request(ev) or self._recovered_task(now)
         if last is None or self._has_words():
             return False
         self._adopt(self._jobs[last], ev)
@@ -277,8 +280,14 @@ class Bridge:
         replied = self._replied
         if replied is None or not self._still_the_reply(replied):
             return None
-        heard = now - self._runtime.floor().caller_quiet_s     # caller audio whose words we may never get
-        return replied.task_id if heard <= replied.until + _TRAILING_S else None
+        return replied.task_id if self._quiet_since(replied.until, now) else None
+
+    def _recovered_task(self, now: float) -> str | None:
+        return self._taken_over[0] if self._taken_over is not None and self._quiet_since(self._taken_over[1], now) else None
+
+    def _quiet_since(self, at: float, now: float) -> bool:
+        """No caller audio since: there may be words in it that we never get."""
+        return now - self._runtime.floor().caller_quiet_s <= at + _TRAILING_S
 
     def _still_the_reply(self, replied: _Replied) -> bool:
         newest = max((turn.started_at for turn in self._runtime.view().turns if turn.who == "caller"), default=float("inf"))
@@ -306,11 +315,12 @@ class Bridge:
         """Ready at the first of: the transcript has caught up, it has gone quiet, settle_ms has passed. With no words at
         all by then: the provider's own text, else wait for some until empty_handoff_s, else it was noise."""
         due = self._settle_due(job.arrived, job.spoken_at)
-        if not self._has_words():
+        has_words = self._has_words() or self._ledger.get(job.id).origin == "follow_up"        # opened with its words
+        if not has_words:
             longest = job.arrived + self._settle_s
             due = longest if job.provider_request else max(longest, job.arrived + self._behaviour.empty_handoff_s.value)
         if _reached(due, now):
-            if self._has_words() or job.provider_request:
+            if has_words or job.provider_request:
                 self._ready(job, now)
             else:
                 self._noise(job, now)
@@ -385,6 +395,8 @@ class Bridge:
 
     # ---- what the caller says (6.6 steps 4 and 6) ----
     def on_caller_words(self, text: str, started_at: float, voiced: bool, now: float) -> None:
+        if started_at != self._utterance_from:
+            self._utterance, self._utterance_from = "", started_at
         self._utterance += text
         if self._stopping and not self._only_a_stop(self._utterance):
             self._stopping = False                         # "stop by the shop on Friday"
@@ -396,8 +408,14 @@ class Bridge:
         job = self._current()
         waiting = job is None or job.phase == "settling" or self._second is not None
         if job is not None and not waiting and not self._is_new(job, started_at, voiced):
-            self._runtime.journal("late_words", {"task_id": job.id, "text": text}, cause=job.id)
-            if self._words <= self._built:
+            follow_up = self._follow_up_in_line()          # the newest words that were handed over are its words
+            owner = job.id if follow_up is None else follow_up.id
+            self._runtime.journal("late_words", {"task_id": owner, "text": text}, cause=owner)
+            if follow_up is not None:
+                self._ledger.set_request(owner, self._ledger.get(owner).request + text)
+                if follow_up.phase == "settling":
+                    self._settle(follow_up, now)
+            elif self._words <= self._built:
                 self._requests._late(self._runtime.view())
             return                                         # they belong to the words the hand-off was for
         self._words += 1
@@ -410,22 +428,33 @@ class Bridge:
             self._settle_second(now)
 
     def on_utterance_end(self, text: str, started_at: float, now: float) -> None:
-        self._utterance = ""
         if self._stopping:
             if self._only_a_stop(text):
-                self._runtime.arm("bridge:stop_settle", self._policy.stop_settle_ms / 1000)
+                self._arm_stop()
                 return
             self._stopping = False
             self._gateway.unblock_writes("stop_phrase")
         job = self._current()
+        newest = self._follow_up_in_line() or job
+        if newest is not None and started_at <= newest.arrived:
+            self._results._begin(newest.id, now)           # it was handed over before the caller had finished
         if (job is not None and job.phase in ("ready", "running") and self._second is None and self._words > self._built
                 and started_at <= job.arrived):
             self._new_speech(job, None, now)               # the hand-off came before the caller had finished
+
+    def _arm_stop(self) -> None:
+        """Counted from the end of the caller's sound; the transcript may come later."""
+        quiet = self._runtime.floor().caller_quiet_s
+        self._runtime.arm("bridge:stop_settle", max(0.0, self._policy.stop_settle_ms / 1000 - quiet))
 
     def on_stop_phrase(self, text: str, now: float) -> None:
         """No NEW write from this instant. The Core has already stopped the sound and emits StopPhrase."""
         self._gateway.block_writes("stop_phrase", now + self._policy.write_settle_s)
         self._stopping = self._approvals.open_question is None     # with a question open it is an answer: no
+        if not self._stopping or self._runtime.floor().caller_talking:
+            self._runtime.disarm("bridge:stop_settle")
+        else:
+            self._arm_stop()                               # the sound had ended before its transcript came
 
     def _is_new(self, job: _Job, started_at: float, voiced: bool) -> bool:
         """Evidence that the words came after the hand-off: their own time, else caller audio since."""
@@ -466,6 +495,7 @@ class Bridge:
         job.replaces = old.request or job.replaces
         job.provider_request = (ev.request if ev else None) or job.provider_request
         job.phase, job.arrived, job.spoken_at = "settling", now, self._spoken_at(ev) if ev else None
+        self._results._begin(job.id, now)
         self._pause(job)
         self._claim(now)
         if not job.steer:
@@ -477,20 +507,24 @@ class Bridge:
 
     def _follow_up(self, job: _Job, ev: WorkCall | None, said: str, now: float) -> None:
         """A write may already be true in the world: the first request ends as it is, and the new words come next."""
-        waiting = next((self._jobs[record.id] for record in self._ledger.queued if record.id in self._jobs), None)
+        waiting = self._follow_up_in_line()
         if waiting is None:
             self._requests._taken = self._requests._seen   # the words of the first request stay with it
             record = self._ledger.open(said.strip(), origin="follow_up", provider_id=None, parent=job.id,
                                        stage_rev=self._runtime.view().stage_revision)
-            waiting = self._jobs[record.id] = _Job(record.id, "agent", now, phase="ready",
-                                                   provider_request=ev.request if ev else None)
+            waiting = self._jobs[record.id] = _Job(record.id, "agent", now, provider_request=ev.request if ev else None)
+            self._results._begin(record.id, now)
             self._changed(record, f"next in line after {job.id}")
         if ev is not None:
             self._take_id(ev.work_id, partial(self._ledger.attach, waiting.id, ev.work_id))
         self._built, self._new_text = self._words, ""
         self._claim(now)
         self._results.progress(self._ledger.get(waiting.id), "next in line, after the request before it", now)
-        self._pump(now)
+        waiting.phase, waiting.arrived, waiting.spoken_at = "settling", now, self._spoken_at(ev) if ev else None
+        self._settle(waiting, now)
+
+    def _follow_up_in_line(self) -> _Job | None:
+        return next((self._jobs[record.id] for record in self._ledger.queued if record.origin == "follow_up"), None)
 
     # ---- running the agent (6.6 step 3) ----
     def start(self, request: str, *, origin: str, optional: bool, now: float) -> str:
@@ -504,6 +538,8 @@ class Bridge:
             self._changed(self._ledger.set_status(record.id, TaskStatus.FAILED, answer=wrap.NO_BACKEND), "there is no agent")
             return record.id
         job = self._jobs[record.id] = _Job(record.id, "agent", now, optional=optional)
+        if origin in ("recovered", "transcript"):
+            self._taken_over = record.id, now
         self._ready(job, now)
         return record.id
 
@@ -518,6 +554,7 @@ class Bridge:
                 return
             self._words, self._new_text = self._words + 1, view.last_caller
         self._new_speech(job, None, now)
+        self._taken_over = (self._follow_up_in_line() or job).id, now
 
     def _ready(self, job: _Job, now: float) -> None:
         self._runtime.disarm(f"bridge:settle:{job.id}")
@@ -540,7 +577,6 @@ class Bridge:
             return
         job.phase, job.steer = "running", False
         task = self._build(job)
-        self._results._begin(job.id, now)
         self._count(job, now)
         self._changed(self._ledger.set_status(job.id, TaskStatus.RUNNING), "the agent is working")
         run = _Run(job.id, task.revision, self._gateway.for_task(job.id, task.revision), f"task:{job.id}.{task.revision}")
@@ -989,7 +1025,8 @@ class Bridge:
             self._deadline(self._jobs[id], now)
         elif kind == "stop_settle" and self._stopping:
             self._stopping = False
-            self.stop("the caller asked to stop", now)
+            if self._only_a_stop(self._utterance):
+                self.stop("the caller asked to stop", now)
             self._gateway.unblock_writes("stop_phrase")    # the task itself is closed for writes
         elif kind in ("inline", "join"):
             for group in {item for item in self._groups.values() if item.name == id}:

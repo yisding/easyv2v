@@ -63,7 +63,7 @@ jobs:
       - run: .venv/bin/pytest ${{ matrix.tests }}
 
   docs:
-    name: generated docs are up to date
+    name: generated docs, README and examples
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

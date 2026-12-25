@@ -103,7 +103,7 @@ class _Exchange:
 
 @dataclass(slots=True)
 class _Span:
-    who: Literal["caller", "voice", "clip"]; start: float; end: float; segment: int = -1
+    who: Literal["caller", "voice", "clip"]; start: float; end: float; seq: int; segment: int = -1
 
 
 class _Call:
@@ -177,10 +177,10 @@ class _Call:
         voice: dict[int, _Span] = {}
         clips: dict[str, _Span] = {}
         waiting: float | None = None                     # the end of an utterance that has had no reply yet
-        for record in self.records:
+        for seq, record in enumerate(self.records):
             t, name, data, cause = float(record["t"]), record["name"], record["data"], record.get("cause")
             if name == "caller_started":
-                caller = _Span("caller", t, self.end)
+                caller = _Span("caller", t, self.end, seq)
                 spans.append(caller)
                 last = self.exchanges[-1] if self.exchanges else None
                 if last is not None and t - last.onset < RESUMED_S:
@@ -197,7 +197,7 @@ class _Call:
                 else:
                     waiting = stopped
             elif name == "assistant_started":
-                voice[data["segment"]] = span = _Span("voice", t, self.end, data["segment"])
+                voice[data["segment"]] = span = _Span("voice", t, self.end, seq, data["segment"])
                 spans.append(span)
                 if caller is not None:
                     self.exchanges.append(_Exchange(None, t, cut_in=True))
@@ -210,7 +210,7 @@ class _Call:
             elif name == "barge_in" and data["phase"] == "dismissed":
                 waiting = None                           # "mm-hm" while the voice talked: nobody owes a reply
             elif name == "directive_state" and data["record"]["state"] == ReceiptState.PLAYING:
-                clips[data["record"]["id"]] = span = _Span("clip", t, self.end)
+                clips[data["record"]["id"]] = span = _Span("clip", t, self.end, seq)
                 spans.append(span)
             elif name == "directive_state" and data["record"]["id"] in clips:
                 clips.pop(data["record"]["id"]).end = t
@@ -218,7 +218,7 @@ class _Call:
                 if cause in clips:
                     clips.pop(cause).end = t
                 elif not any(span.who == "clip" and span.end == t for span in spans):
-                    spans.append(_Span("clip", t, t))
+                    spans.append(_Span("clip", t, t, seq))
         self.unanswered = int(waiting is not None)
         return sorted(spans, key=lambda span: (span.start, span.end))
 
@@ -460,25 +460,43 @@ def _second_status(call: _Call) -> int:
 
 def _turns(call: _Call) -> tuple[Turn, ...]:
     """The conversation as heard, in the order in which it began."""
-    turns: list[Turn] = []
-    caller, voice = call.said("caller"), {span.segment: span for span in call.said("voice")}
+    return tuple(sorted((turn for _, turn in _heard(call)), key=lambda turn: turn.started_at))
+
+
+def _heard(call: _Call) -> list[tuple[int, Turn]]:
+    """Every turn, with the place of the record that opened it."""
+    caller, voice, app = list[tuple[int, Turn]](), dict[int, tuple[int, Turn]](), list[tuple[int, Turn]]()
+    spans, voices = call.said("caller"), {span.segment: span for span in call.said("voice")}
     texts = {receipt.id: receipt.text for receipt in call.receipts}
-    for t, data, _ in call.of("caller_said"):
-        if data["settled"]:
-            span = next((span for span in reversed(caller) if span.start <= t), None)
-            fresh = span is not None and not any(turn.who == "caller" and turn.started_at == span.start for turn in turns)
-            started, ended = (span.start, span.end) if span is not None and fresh else (t, t)
-            turns.append(Turn("caller", data["text"], started, ended))
-    latest = {data["segment"]: (t, data) for t, data, _ in call.of("assistant_said")}         # a later one corrects it
-    for segment, (t, data) in latest.items():
-        span = voice.get(segment)
-        turns.append(Turn("assistant", data["text"], span.start if span else t, span.end if span else t,
-                          unheard=data["unheard"], interrupted=data["interrupted"], confidence=Confidence(data["confidence"])))
-    for t, data, cause in call.of("clip_played"):
-        span = next((span for span in reversed(call.said("clip")) if span.end <= t), None)
-        turns.append(Turn("app", texts.get(cause or "", "") or data["clip_id"], span.start if span else t, t,
-                          interrupted=data["fraction"] < 1.0))
-    return tuple(sorted(turns, key=lambda turn: turn.started_at))
+    for seq, record in enumerate(call.records):
+        t, name, data = float(record["t"]), record["name"], record["data"]
+        if name == "caller_said" and data["settled"]:
+            span = next((span for span in reversed(spans) if span.start <= t), None)
+            if span is None or any(turn.started_at == span.start for _, turn in caller):
+                span = _Span("caller", t, t, seq)
+            caller.append((span.seq, Turn("caller", data["text"].strip(), span.start, span.end)))
+        elif name == "assistant_said":                   # a later one corrects it
+            span = voices.get(data["segment"]) or _Span("voice", t, t, seq)
+            voice[data["segment"]] = span.seq, Turn(
+                "assistant", data["text"].strip(), span.start, span.end, unheard=data["unheard"].strip(),
+                interrupted=data["interrupted"], confidence=Confidence(data["confidence"]))
+        elif name == "clip_played":
+            span = next((span for span in reversed(call.said("clip")) if span.end <= t), None) or _Span("clip", t, t, seq)
+            text = texts.get(record.get("cause") or "", "")
+            words = _clip_words(text, data["fraction"])
+            app.append((span.seq, Turn("app", words or ("" if text else data["clip_id"]), span.start, t,
+                                       unheard=text[len(words):].strip(), interrupted=data["fraction"] < 1.0)))
+    return [*caller, *voice.values(), *app]
+
+
+def _clip_words(text: str, fraction: float) -> str:
+    """The words of a clip that were certainly heard: rounded down, by words and by characters, as the player does it."""
+    words = text.split(" ")
+    count = len(words)
+    while fraction < 1.0 and count and (count > fraction * len(words)
+                                        or len(" ".join(words[:count])) + 1 > fraction * (len(text) + 1)):
+        count -= 1
+    return " ".join(words[:count])
 
 
 def _usage(call: _Call) -> tuple[dict[str, float], bool]:
@@ -505,7 +523,7 @@ def render_timeline(records: Iterable[Mapping[str, Any]], *, width: int = 110) -
     sizes: dict[Lane, tuple[int, int]] = {
         "caller": (0, left - 1), "voice": (left, middle - 1), "runtime": (left + middle, room - left - middle)}
     lines = [f"  {'time':<6}{'caller':<{left}}{'voice':<{middle}}runtime"]
-    for t, lane, text in sorted(_entries(call), key=lambda entry: entry[0]):
+    for t, _, lane, text in sorted(_entries(call), key=lambda entry: entry[:2]):
         indent, size = sizes[lane]
         for number, part in enumerate(textwrap.wrap(text, size) or [""]):
             stamp = f"{t:04.1f}" if number == 0 else ""
@@ -513,42 +531,48 @@ def render_timeline(records: Iterable[Mapping[str, Any]], *, width: int = 110) -
     return "\n".join(lines)
 
 
-def _entries(call: _Call) -> Iterable[tuple[float, Lane, str]]:
-    for turn in _turns(call):
+def _entries(call: _Call) -> Iterable[tuple[float, int, Lane, str]]:
+    """The lines with their time and the place of their record, which orders the lines of one moment."""
+    for seq, turn in _heard(call):
         if turn.who == "caller":
-            yield (turn.ended_at or turn.started_at), "caller", turn.text
+            yield (turn.ended_at or turn.started_at), seq, "caller", turn.text
         elif turn.who == "app":
-            yield turn.started_at, "voice", f"[clip] {turn.text}"
+            yield turn.started_at, seq, "voice", f"[clip] {turn.text}" + ("--" if turn.interrupted else "")
         else:
-            yield turn.started_at, "voice", turn.text + ("--" if turn.interrupted else "")
-    for t, data, _ in call.of("reply_timed"):
-        if data["cut_in"]:
-            yield t, "runtime", "cut-in: the voice began while the caller was not done"
-        elif data["first_word_ms"] is not None:
-            yield t, "runtime", f"first word {data['first_word_ms'] / 1000:.1f} s"
+            yield turn.started_at, seq, "voice", turn.text + ("--" if turn.interrupted else "")
+    told = {record["data"]["task_id"]: seq for seq, record in enumerate(call.records) if record["name"] == "answer_told"}
     ended: set[str] = set()
-    for t, _, data in call.directives():
-        receipt = _record(ReceiptRecord, data["record"])
-        if receipt.state in (ReceiptState.HELD, ReceiptState.SENT, ReceiptState.ACKED, ReceiptState.PLAYING) or receipt.id in ended:
-            continue
-        ended.add(receipt.id)
-        yield t, "runtime", _receipt_line(receipt)
-    told = {data["task_id"]: (t, data) for t, data, _ in call.of("answer_told")}
-    for task_id, (t, data) in told.items():
-        took = f", answer {data['answer_ms'] / 1000:.1f} s" if data["answer_ms"] is not None else ""
-        yield t, "runtime", f"{task_id} told: {data['told']}{took}"
     before: dict[str, TaskRecord] = {}
-    for t, task in call.task_log:
-        old = before.get(task.id)
-        before[task.id] = task
-        if old is not None and task.revision > old.revision:
-            yield t, "runtime", f"task {task.id} revised (rev {task.revision}): {task.status}"
-        elif old is None or task.status != old.status:
-            asks = f": {task.asking}" if task.status is TaskStatus.ASKING and task.asking else ""
-            yield t, "runtime", f"task {task.id} {task.status}{asks}"
-    for name, line in _LINES.items():
-        for t, data, _ in call.of(name):
-            yield t, "runtime", line(data)
+    for seq, record in enumerate(call.records):
+        t, name, data = float(record["t"]), record["name"], record["data"]
+        line = ""
+        if name == "reply_timed":
+            if data["cut_in"]:
+                line = "cut-in: the voice began while the caller was not done"
+            elif data["first_word_ms"] is not None:
+                line = f"first word {data['first_word_ms'] / 1000:.1f} s"
+        elif name in ("directive_issued", "directive_state"):
+            receipt = _record(ReceiptRecord, data["record"])
+            if receipt.state not in (ReceiptState.HELD, ReceiptState.SENT, ReceiptState.ACKED, ReceiptState.PLAYING) and (
+                    receipt.id not in ended):
+                ended.add(receipt.id)
+                line = _receipt_line(receipt)
+        elif name == "answer_told" and told[data["task_id"]] == seq:
+            took = f", answer {data['answer_ms'] / 1000:.1f} s" if data["answer_ms"] is not None else ""
+            line = f"{data['task_id']} told: {data['told']}{took}"
+        elif name == "task_changed":
+            task = _record(TaskRecord, data["task"])
+            old = before.get(task.id)
+            before[task.id] = task
+            if old is not None and task.revision > old.revision:
+                line = f"task {task.id} revised (rev {task.revision}): {task.status}"
+            elif old is None or task.status != old.status:
+                asks = f": {task.asking}" if task.status is TaskStatus.ASKING and task.asking else ""
+                line = f"task {task.id} {task.status}{asks}"
+        elif name in _LINES:
+            line = _LINES[name](data)
+        if line:
+            yield t, seq, "runtime", line
 
 
 def _receipt_line(receipt: ReceiptRecord) -> str:
@@ -569,9 +593,10 @@ _LINES: Mapping[str, Callable[[Mapping[str, Any]], str]] = {
     "stage_changed": lambda data: f"stage    {data['before'] or '(start)'} -> {data['after']} (rev {data['revision']})",
     "stage_refused": lambda data: f"stage    x {data['stage']} -> {data['to']} refused: {data['reason']}",
     "tool_denied": lambda data: f"tool   x {data['name']} denied: {data['rule']}",
-    "tool_finished": lambda data: f"tool   {'+' if data['ok'] else '!'} {data['name']}",
+    "tool_finished": lambda data: f"tool   + {data['name']}" if data["ok"] else f"tool   ! {data['name']} failed or was stopped",
     "monitor_tripped": lambda data: f"monitor  ! {data['monitor']} tripped, {data['escaped_ms'] / 1000:.1f} s escaped",
     "handoff_recovered": lambda data: f"recovery ! no hand-off ({data['rule']}) -> task {data['task_id']}",
+    "promise_unbacked": lambda data: f'recovery ! no work behind "{data["text"].strip()}"',
     "claim_unbacked": lambda data: f'recovery ! nothing backs "{data["text"]}"',
     "question_answered": lambda data: f"{data['task_id']} question answered: {data['kind']}",
     "dead_air": lambda data: f"silence  {data['seconds']:.1f} s" + (f", waiting on {data['waiting_on']}" if data["waiting_on"] else ""),

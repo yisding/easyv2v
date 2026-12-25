@@ -36,10 +36,8 @@ Work that started under old circumstances comes back late. Each kind carries a n
 
 ## What always holds
 
-These are the rules that the engine is built to keep. Unit tests check them, and so does a test that shuffles the events of thousands of
-generated calls. **That test does not pass yet with all real parts connected**: around a replaced connection it has found answers that
-counted as heard with too little proof.
-
+These are the rules that the engine is built to keep. Unit tests check them, and so does a test that shuffles the events of 2,000
+generated calls, with all real parts and a scripted voice.
 
 - A tool that the current stage does not allow does not run.
 - A write under an outdated request does not start. A write that has started runs to its end once, whatever happens to its agent run.

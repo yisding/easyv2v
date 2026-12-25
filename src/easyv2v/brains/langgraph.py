@@ -61,14 +61,15 @@ def LangGraph(graph: Any, *, input: Callable[[str], Any] | None = None, config: 
         raise error("E101", message="question= and resume= belong together: one reads your interrupt payload, the other "
                                     "builds the value the graph continues with", fix="pass both, or neither")
     _check_memory(memory, window)
-    if input is None and "messages" not in getattr(graph, "channels", ("messages",)):
+    channels = _of_graph(graph, "channels")
+    if input is None and channels is not None and "messages" not in channels:
         raise error("E104", message="this graph has no `messages` in its state, so it cannot be told the request as it is",
                     fix='say how: LangGraph(graph, input=lambda text: {"question": text})')
     return _LangGraphBrain(graph, input, config, question, resume, memory, window)
 
 
 def _checkpointer(graph: Any) -> Any:
-    saver = getattr(graph, "checkpointer", None)
+    saver = _of_graph(graph, "checkpointer")
     return None if isinstance(saver, bool) else saver
 
 
@@ -413,14 +414,10 @@ def _tripwire(gateway: ToolGateway) -> Any:
                 self._on_loop(lambda: gateway.finished(call_id, ok=ok, result=result))
 
         def _admit(self, name: str, arguments: dict[str, Any], call_id: str) -> Allow | Deny | Replayed:
-            asking = gateway.admit(name, arguments, call_id)
-            assert inspect.iscoroutine(asking)
-            try:
-                asking.send(None)
-            except StopIteration as done:
-                ruling: Allow | Deny | Replayed = done.value
-            else:
-                asking.close()
+            at_once = getattr(gateway, "_admit_now", None)     # the gateway of a run has it; a test double may not
+            ruling: Allow | Deny | Replayed | None = (
+                at_once(name, arguments, call_id) if at_once is not None else _one_step(gateway.admit(name, arguments, call_id)))
+            if ruling is None:
                 return Deny(f"DENIED: {name} has to wait for an approval or for the caller, and this agent's tools cannot "
                             "wait. It has NOT happened.")
             if isinstance(ruling, Allow) and ruling.arguments is not None and dict(ruling.arguments) != arguments:
@@ -453,6 +450,17 @@ def _tripwire(gateway: ToolGateway) -> Any:
     return Tripwire()
 
 
+def _one_step(asking: Any) -> Any:
+    """The result of a coroutine that ends without waiting. None when it would wait."""
+    assert inspect.iscoroutine(asking)
+    try:
+        asking.send(None)
+    except StopIteration as done:
+        return done.value
+    asking.close()
+    return None
+
+
 # ---- what the graph can do -------------------------------------------------------------------------------
 def _describe(graph: Any, memory: Any, *, asks: bool) -> BrainInfo:
     from langgraph.prebuilt import ToolNode
@@ -467,7 +475,7 @@ def _describe(graph: Any, memory: Any, *, asks: bool) -> BrainInfo:
         name in ("__start__", "model", "tools") or "." in name for name in graph.nodes)
     tools = {name: _first_line(tool.description) for _, node in nodes for name, tool in node.tools_by_name.items()}
     waits = [set(rules) for item in _reachable(graph) if isinstance(rules := _attribute(item, "interrupt_on"), dict)]
-    name = getattr(graph, "name", None) or type(graph).__name__
+    name = _attribute(graph, "name") or type(graph).__name__
     return BrainInfo(name=f"{name} ({'LangGraph' if graphs else 'LangChain'})",
                      tools=ToolControl.INTERCEPT if intercepts else ToolControl.ABORT, memory=memory, asks=asks,
                      tool_list=tuple(tools.items()) if whole else None, needs_approval=frozenset().union(*waits),
@@ -515,15 +523,23 @@ def _reachable(root: Any) -> Iterator[Any]:
         elif issubclass(kind, functools.partial):
             todo += [item.func, *item.args]
         elif issubclass(kind, Runnable | PregelNode):
-            todo += [getattr(item, part, None) for part in _PARTS]
+            todo += [_attribute(item, part) for part in _PARTS]
 
 
 def _attribute(item: Any, name: str) -> Any:
-    """An attribute of an object that may be anything, such as a proxy that fails when it is looked at."""
+    """An attribute of an object that may be anything. object's own lookup leaves out __getattr__ and __getattribute__ of
+    its class: a configurable model builds the real client there, and a proxy may fail."""
     try:
-        return getattr(item, name, None)
+        return object.__getattribute__(item, name)
     except Exception:
         return None
+
+
+def _of_graph(graph: Any, name: str) -> Any:
+    """An attribute of the graph inside bind(), with_retry() and the like."""
+    while (inner := _attribute(graph, "bound")) is not None:
+        graph = inner
+    return _attribute(graph, name)
 
 
 def _filled(cell: Any) -> bool:

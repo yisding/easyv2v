@@ -336,3 +336,54 @@ def test_no_window_outlives_its_hard_limit() -> None:
             bench.tick(float(now))
         assert all(receipt.settled for receipt in receipts), (name, [receipt.state for receipt in receipts])
         assert not bench.verifier._watches
+
+
+def test_words_of_the_old_connection_prove_nothing_on_the_new_one() -> None:
+    bench = Bench()                                         # the old timeline is far ahead of the new one
+    bench.piece(1, SLOT, 60_000, None, 1.0)
+    bench.verifier.gap("reconnect", 1.5)
+    receipt = bench.place(d.Tell(SLOT, retry=0), 2.0, ms=300)
+    bench.said(1, SLOT, started=0.9, now=2.5)
+    assert not receipt.settled and receipt.timing.opportunity is None
+    bench.tick(6.0)
+    assert receipt.state is S.FAILED                        # and it does not keep the window open either
+    again = bench.place(d.Tell(SLOT), 7.0, ms=5_000)
+    bench.piece(2, SLOT, 5_200, 7.4, 7.5)
+    assert again.state is S.OBSERVED and again.evidence[-1].already_true
+    by_ear = Bench(BIDI)
+    by_ear.said(1, "Let me check.", started=0.5, now=0.9, ended=False)
+    by_ear.verifier.gap("reconnect", 1.0)
+    receipt = by_ear.place(d.Tell(SLOT), 1.5)
+    by_ear.said(1, f"Let me check. {SLOT}", started=0.5, now=2.5)
+    assert not receipt.settled
+
+
+def test_an_answer_that_joins_the_running_utterance() -> None:
+    def running(directive: d.Directive, name: str = BIDI) -> tuple[Bench, Receipt]:
+        bench = Bench(name)
+        bench.said(1, "Let me", started=0.5, now=0.9, unheard=" check that.", ended=False)
+        return bench, bench.place(directive, 1.0)
+
+    bench, receipt = running(d.AnswerLine(SLOT, retry=0))
+    bench.said(1, "Let me check that.", started=0.5, now=1.8, unheard=f" {SLOT}", ended=False)
+    assert bench.tick(6.0) == []                            # it is being said right now
+    bench.said(1, f"Let me check that. {SLOT}", started=0.5, now=6.5)
+    assert receipt.state is S.OBSERVED and receipt.evidence[-1].confidence is LOW
+    assert receipt.evidence[-1].text == SLOT and receipt.timing.opportunity is None
+    # what was known at the placement is not evidence, and the utterance is no missed chance
+    bench, receipt = running(d.AnswerLine("Let me check that.", retry=0))
+    bench.said(1, "Let me check that.", started=0.5, now=2.0)
+    assert bench.tick(4.0) == [] and not receipt.settled
+    bench.said(2, "Let me check that.", started=4.2, now=4.8)
+    assert receipt.state is S.OBSERVED and receipt.evidence[-1].confidence is MEDIUM
+    # any words would do for these, so the rest of the sentence shows nothing; and it breaks no rule
+    for directive in (d.StatusLine("Still working.", expect=d.any_speech()), d.Tell("All sorted."),
+                      d.Tell(SLOT, expect=d.never(d.mentions("refund")))):
+        bench, receipt = running(directive)
+        bench.said(1, "Let me check that. No refund, it is so.", started=0.5, now=2.0)
+        assert not receipt.settled, directive
+    # cut before the caller heard it
+    bench, receipt = running(d.AnswerLine(SLOT, retry=0))
+    bench.said(1, "Let me check that.", started=0.5, now=2.0, unheard=f" {SLOT}")
+    bench.tick(5.0)
+    assert receipt.state is S.CUT_OFF

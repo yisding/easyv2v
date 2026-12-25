@@ -170,6 +170,19 @@ def test_voice_edges_carry_the_arrival_of_the_last_voiced_frame() -> None:
     assert stop.at > 0.18
 
 
+def test_last_voiced_at_is_known_before_the_end_of_speech_is() -> None:
+    rig = Rig(echo="aec")
+    assert rig.uplink.last_voiced_at is None
+    rig.tick(10, tone(20, level=600))                      # 0.00 to 0.18
+    rig.tick(5, silence(PCM16, 20))
+    assert rig.edges() == [True], "the detector still waits"
+    assert rig.uplink.last_voiced_at == pytest.approx(0.18)
+    rig.voice = True                                       # what is left of our own voice is no speech
+    assert rig.uplink.last_voiced_at is None
+    rig.tick(2, tone(20, level=9000))
+    assert rig.uplink.last_voiced_at == pytest.approx(0.32)
+
+
 def test_a_transport_that_sends_nothing_when_quiet_still_ends_the_utterance() -> None:
     rig = Rig()
     rig.tick(10, tone(20))

@@ -28,7 +28,7 @@ from easyv2v.testing.rehearse import rehearse
 from easyv2v.testing.script import on_caller
 from easyv2v.types import Floor, TaskStatus, Told
 from tests.bridge.rig import BIDI, DUPLEX, Rig
-from tests.support import caller, make_row, make_tool
+from tests.support import assistant, caller, make_row, make_tool
 
 
 def _rules(rig: Rig) -> list[str]:
@@ -395,3 +395,68 @@ def test_a_reply_handed_over_again_in_a_real_session(like: str) -> None:
         assert [event.kind for event in call.events(QuestionAnswered)] == ["yes"]
         assert len(call.events(QuestionAsked)) == len(call.events(HandoffAdopted)) == len(call.report.tasks) == 1
         assert call.voice_said("booked for Friday at three")
+
+
+@pytest.mark.parametrize("handed_over", [False, True])
+async def test_a_changed_mind_revises_the_task_that_is_asking(handed_over: bool) -> None:
+    """6.8: unclear for the question, and rule 4 revises the task, which closes the question."""
+    rig = Rig(real_gateway=True)
+    run = await rig.running("Actually, refund order 42.")
+    rig.runtime.spawn("test:ask", run.ctx.ask(Question("Shall I refund 49 dollars?")))
+    await rig.turn()
+    rig.caller_settled()                                   # the request itself is no change of mind
+    assert rig.approvals.open_question is not None and not _rules(rig)
+    await rig.advance(1.0)
+    rig.say("Hm, let me think.")
+    rig.caller_settled()
+    assert rig.approvals.open_question is not None and not _rules(rig)
+    await rig.advance(1.0)
+    rig.say("Actually, make it a voucher instead.")
+    if handed_over:
+        rig.call()
+    await rig.advance(0.6)
+    rig.caller_settled()
+    await rig.advance(0.4)
+    assert [event.kind for event in rig.runtime.emitted(QuestionAnswered)] == ["superseded"]
+    assert _rules(rig) == ["correction"] and rig.task().revision == 2 and len(rig.ledger.all) == 1
+    assert "voucher" in rig.agent.runs[-1].task.request and run.cancelled
+
+
+@pytest.mark.parametrize("name", ["openai/gpt-live-1.2", BIDI])
+async def test_the_handoff_of_words_that_recovery_took_opens_no_second_task(name: str) -> None:
+    """The voice hands over after recovery revised or started the task, and after that task has already been answered."""
+    for revised in (True, False):
+        rig = Rig(name)
+        if revised:
+            await rig.running("Book me in on Thursday.")
+            rig.say("Actually, on Friday.")
+            rig.caller_settled()
+        else:
+            rig.say("Book me in on Friday.")
+            rig.voice("Let me check that.")
+            rig.exchange_settled()
+        assert len(_rules(rig)) == 1
+        await rig.advance(0.4)
+        rig.agent.runs[-1].answer("Friday is booked.")
+        await rig.turn()
+        rig.move(rig.answers[-1], ReceiptState.SENT)
+        runs = len(rig.agent.runs)
+        rig.call("late", request="on Friday")
+        await rig.advance(5.0)
+        assert len(rig.ledger.all) == 1 and len(rig.agent.runs) == runs and not rig.ledger.unanswered()
+        await rig.silence(5.0)
+        rig.floor(Floor.QUIET, caller_quiet_s=0.1)         # the caller spoke again, and no transcript of it came
+        rig.call("next", request="and a taxi")
+        await rig.advance(5.0)
+        assert len(rig.ledger.all) == 2 and rig.agent.runs[-1].task.request == "and a taxi"
+
+
+async def test_a_promise_the_caller_cut_is_not_about_their_new_words() -> None:
+    rig = Rig()
+    before = assistant("Let me check that.", rig.now, interrupted=True)
+    await rig.advance(1.0)
+    rig.runtime.set_view(turns=(before,))
+    rig.say("Stop by the shop on Friday.")
+    rig.recovery.on_voice_utterance("Let me check that.", True, rig.now)       # reported at the cut
+    rig.exchange_settled()
+    assert not rig.runtime.emitted(PromiseUnbacked) and not rig.ledger.all

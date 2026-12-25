@@ -76,6 +76,7 @@ class _Call:
     failed_before: bool = False                            # what is replayed is not a success
     parked: bool = False
     replaced_by: _Call | None = None                       # the same call under another id, admitted before this one ran
+    at_once: bool = False                                  # admission may not wait (tool control ABORT)
     lent: bool = False                                     # run() of a call it replaced ran it
     abandoned: bool = False                                # its owner ended before run() or finished()
     ended: asyncio.Event = field(default_factory=asyncio.Event)
@@ -200,9 +201,10 @@ class Gateway:
         return None
 
     # ---- admission (5.7) ----
-    async def _admit(self, run: _RunGateway, name: str, arguments: Mapping[str, Any],
-                     call_id: str) -> Allow | Deny | Replayed:
+    async def _admit(self, run: _RunGateway, name: str, arguments: Mapping[str, Any], call_id: str, *,
+                     at_once: bool = False) -> Allow | Deny | Replayed:
         entry = self._entry(run.task_id, run.revision, run.origin, name, arguments, call_id)
+        entry.at_once = at_once
         self._runtime.emit(ToolRequested(call=entry.call, cause=run.task_id))
         try:
             ruling = await self._decide(entry)
@@ -292,7 +294,8 @@ class Gateway:
                          if other is not entry and other.call.idempotency_key == key), None)
             if twin is None:
                 break
-            mine = twin.call.id == entry.call.id or (me is not None and twin.owner is me)
+            # At once means that run() is never used, so a call under another id may be running although it was not started
+            mine = twin.call.id == entry.call.id or (me is not None and twin.owner is me and not entry.at_once)
             if mine and not twin.started and twin in self._in_flight:
                 self._in_flight.remove(twin)               # the same call, gated twice before it ran
                 self._record(twin, "denied")
@@ -359,6 +362,8 @@ class Gateway:
                 return denial
             self._record(entry, "asking")
             self._wait_for(entry, "the caller's answer")
+            if entry.at_once:
+                await asyncio.sleep(0)                     # _admit_now() ends here: the question must not go out
             reply = await self._approvals.ask(entry.call.task_id, asked[0], values=asked[1])
             if not reply.approved:
                 said = f' They said: "{reply.text}".' if reply.text else ""
@@ -369,11 +374,12 @@ class Gateway:
     async def _ruling(self, gate: GateFn, entry: _Call) -> Allow | AskCaller | _Denial:
         """Ask the developer's code. An exception, a timeout and anything that is not a ruling deny."""
         name = entry.call.name
-        limit = None if _current_task() is None else asyncio.timeout(entry.rule.gate_timeout_s)    # it needs a task
+        inline = entry.at_once or _current_task() is None      # a timeout needs a task
+        limit = None if inline else asyncio.timeout(entry.rule.gate_timeout_s)
         token = bind_call(self._runtime.call_handle(entry.call))
         try:
             async with limit or contextlib.nullcontext():
-                ruling = await _call(gate, entry.call, self._runtime.view("tool"))
+                ruling = await _call(gate, entry.call, self._runtime.view("tool"), inline=inline)
         except Exception as failure:
             if limit is not None and limit.expired():
                 return _Denial("timeout", f"the approval for {name} did not come in time.")
@@ -404,7 +410,7 @@ class Gateway:
                 if isinstance(confirm, str):
                     line, values = _fill(confirm, call.arguments)
                 else:
-                    line = await _call(confirm, call)
+                    line = await _call(confirm, call, inline=entry.at_once or _current_task() is None)
                     values = _values_in(line, call.arguments)
             except Exception as failure:
                 self._runtime.emit(Problem(code="confirm_failed", message=f"confirm= of {call.name} raised {failure!r}",
@@ -598,6 +604,18 @@ class _RunGateway:
     async def admit(self, name: str, arguments: Mapping[str, Any], call_id: str) -> Allow | Deny | Replayed:
         return await self._gateway._admit(self, name, arguments, call_id)
 
+    def _admit_now(self, name: str, arguments: Mapping[str, Any], call_id: str) -> Allow | Deny | Replayed | None:
+        """admit() for an agent whose tools cannot wait (tool control ABORT). Your synchronous code runs here, on the loop.
+        None: the call would have to wait, and was not admitted."""
+        admission = self._gateway._admit(self, name, arguments, call_id, at_once=True)
+        try:
+            admission.send(None)
+        except StopIteration as done:
+            ruling: Allow | Deny | Replayed = done.value
+            return ruling
+        admission.close()
+        return None
+
     async def run(self, call_id: str, invoke: Callable[[], Awaitable[Any]]) -> Any:
         return await self._gateway._run(self.task_id, call_id, invoke)
 
@@ -621,12 +639,11 @@ class _RunGateway:
         return await self.run(call_id, lambda: body(**final))
 
 
-async def _call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Call the developer's function: async on the loop, sync in a worker thread. Outside a task nobody can wait for a
-    thread (a tripwire drives admit() from a synchronous hook), so there a sync function runs inline."""
+async def _call(fn: Callable[..., Any], *args: Any, inline: bool = False, **kwargs: Any) -> Any:
+    """Call the developer's function: async on the loop, sync in a worker thread, or inline where nobody can wait for one."""
     if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
         return await fn(*args, **kwargs)
-    result = fn(*args, **kwargs) if _current_task() is None else await asyncio.to_thread(fn, *args, **kwargs)
+    result = fn(*args, **kwargs) if inline else await asyncio.to_thread(fn, *args, **kwargs)
     return await result if inspect.isawaitable(result) else result
 
 

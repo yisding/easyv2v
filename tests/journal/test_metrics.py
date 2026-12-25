@@ -393,3 +393,44 @@ def test_timeline_has_four_lanes_and_keeps_its_width() -> None:
     assert any("task t1 revised (rev 2)" in line for line in lines)
     for width in (70, 110):
         assert all(len(line) <= width for line in lanes(call.journal.records(), width))
+
+
+def test_an_interrupted_clip_claims_only_the_words_that_were_played() -> None:
+    call = Script()
+    for number, (text, fraction) in enumerate((("one two three four five six", 0.55), ("a b c extraordinarily", 0.75),
+                                               ("This call is recorded.", 1.0), ("", 0.5))):
+        call.receipt(number, f"r{number}", "say", ReceiptState.PLAYING, text=text)
+        call.add(number + 0.5, ev.ClipPlayed(clip_id=f"c{number}", fraction=fraction, confirmed=True, cause=f"r{number}"))
+    assert [(turn.text, turn.unheard, turn.interrupted) for turn in call.report().turns] == [
+        ("one two three", "four five six", True), ("a b c", "extraordinarily", True), ("This call is recorded.", "", False),
+        ("c3", "", True)]
+    call = Script()                                        # by words alone this would be four of five
+    call.receipt(0.0, "r1", "say", ReceiptState.PLAYING, text="extraordinarily long words come first")
+    call.add(1.0, ev.ClipPlayed(clip_id="c1", fraction=0.4, confirmed=True, cause="r1"))
+    assert call.report().turns[0].text == ""
+
+
+def test_turns_carry_no_space_of_the_transcript() -> None:
+    call = Script()
+    call.caller(0.0, 1.0, " Hello there")
+    call.starts(2.0)
+    call.stops(3.0, " Okay, tell me", unheard=" more.", interrupted=True)
+    assert [(turn.text, turn.unheard) for turn in call.report().turns] == [("Hello there", ""), ("Okay, tell me", "more.")]
+
+
+def test_lines_of_one_moment_keep_the_order_of_the_records() -> None:
+    call = Script()
+    call.caller(0.0, 1.0, "Yes")
+    call.task(2.0, status=TaskStatus.ASKING)
+    call.add(3.0, ev.QuestionAnswered(task_id="t1", kind="yes", words="Yes"))
+    call.task(3.0, status=TaskStatus.RUNNING)
+    call.add(3.0, ev.ToolFinished(call_id="x", name="book_slot", ok=True, ms=5.0, replayed=False))
+    call.add(3.0, ev.StageChanged(before="schedule", after="wrap_up", revision=2, by="app"))
+    call.starts(3.0)
+    call.timed(3.0, 2000.0)
+    call.add(3.0, ev.PromiseUnbacked(text=" I'll check that."))
+    call.stops(4.0, "Booked.")
+    lines = [" ".join(line.split()) for line in lanes(call.journal.records(), 200)]
+    parts = ("question answered: yes", "task t1 running", "tool + book_slot", "stage schedule -> wrap_up", "Booked.",
+             "first word 2.0 s", 'recovery ! no work behind "I\'ll check that."')
+    assert [next(at for at, line in enumerate(lines) if part in line) for part in parts] == list(range(3, 10)), lines

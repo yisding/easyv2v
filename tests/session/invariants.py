@@ -63,6 +63,7 @@ class Checker:
         self._tasks = self._statuses()
         self._conn = 0
         self._answering: dict[str, str] = {}
+        self._enforced = Counter[str]()                                # clip id -> receipts that say it was played
         self._barged = False
         self._watch()
 
@@ -350,9 +351,15 @@ class Checker:
                     self.fail("I10", f"enforced on {sorted(kinds)}: {directive}")
 
     def _confirmed(self, directive: Say) -> None:
-        clip = directive.line
-        if isinstance(clip, Clip) and not (self.parts.player.ledger.clip_confirmed(clip.id) and clip.text in self.call.played):
-            self.fail("I22", f"{clip.text!r} is enforced; played was {self.call.played!r}")
+        """Each enforced receipt needs a playing of its own. The next playing of the same clip may have begun already."""
+        clip, ledger = directive.line, self.parts.player.ledger
+        if isinstance(clip, Clip):
+            self._enforced[clip.id] += 1
+            whole = sum(name == clip.id and playing.written >= playing.total
+                        and ledger._epochs[playing.epoch].confirmed >= playing.start + playing.total
+                        for name, playing in ledger._clips)
+            if self._enforced[clip.id] > min(whole, self.call.played.count(clip.text)):
+                self.fail("I22", f"{clip.text!r} is enforced; played was {self.call.played!r}")
 
     def _check_tasks(self) -> None:
         tasks = self._statuses()

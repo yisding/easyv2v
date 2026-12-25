@@ -199,6 +199,7 @@ class Session:
             post=core.post, feed_silence=lambda: core.feed_silence, deaf=lambda: core.deaf,
             voice_audible=lambda: parts.player.audible)
         core.received_ms = lambda: self._uplink.received_ms
+        core.last_voiced = lambda: self._uplink.last_voiced_at
         self._journal.fences = core.fences
         self._digest = self._link.prepare().digest()                 # runs model.check(): keys and ranges, before any I/O
         self._lifecycle = Lifecycle(

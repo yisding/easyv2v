@@ -193,6 +193,25 @@ def test_ride_along_on_quiet_line() -> None:                                    
     assert queue.due(Floor.QUIET, 95.0) == [["clip"]]
 
 
+def test_a_correction_leaves_after_the_notes() -> None:                         # rule 4
+    for name, wanted in ((LIVE, [["stop"], ["note"], ["fix"]]), (BIDI, [["note", "fix"]])):
+        queue = Queue(name)
+        queue.offer("fix", d.Correct("We close at four."))
+        if name == LIVE:
+            queue.offer("stop", d.StopOrder("Stop."))
+        queue.offer("note", d.HeardNote("They heard only this."))
+        assert queue.due(make_floor(Floor.QUIET, gate="closed"), 0.0) == wanted
+
+
+def test_the_waiting_clip_does_not_wait_for_speech_owed() -> None:
+    queue, owed = Queue(), make_floor(Floor.WORKING, speech_owed=True)
+    queue.offer("app", d.Say(CLIP, key="waiting"))
+    queue.offer("goodbye", d.Say(CLIP, key="goodbye", source="runtime"))
+    assert queue.due(owed, 0.0) == []
+    queue.offer("waiting", d.Say(CLIP, key="waiting", source="runtime"), 0.1)
+    assert queue.due(owed, 0.1) == [["waiting"]]
+
+
 def test_key_supersedes_held() -> None:
     queue = Queue()
     assert queue.offer("old", d.Note("tier=silver", key="tier")) == ()
@@ -255,6 +274,23 @@ def test_fresh_words_hold_bound_answer() -> None:
     capped = held()
     assert capped.due(waiting, 4.9) == []
     (release,) = capped.engine.due(waiting, 5.0)
+    assert release.forced
+
+
+@pytest.mark.parametrize("name", ROW_NAMES)
+def test_an_answer_waits_while_the_caller_talks(name: str) -> None:
+    """The words that make it stale may still be on their way, and the voice's onset alone does not resolve them."""
+    queue = Queue(name)
+    queue.offer("answer", bound())
+    talking = make_floor(Floor.CALLER, since_caller_text_s=9.0)
+    assert queue.due(talking, 0.1) == [] and queue.engine.waiting_for("answer") == "caller talking"
+    queue.engine.fresh_words("t1", True)
+    onset = make_floor(Floor.VOICE, turn="committed", model_speaking=True)
+    assert queue.due(onset, 0.6) == [] and queue.engine.waiting_for("answer") == "new caller words"
+    assert queue.due(make_floor(Floor.QUIET, turn="committed"), 1.4) == [["answer"]]
+    queue.offer("answer", bound(), 10.0)
+    assert queue.due(talking, 14.9) == []
+    (release,) = queue.engine.due(talking, 15.0)            # "hold, at most 5 s", also where the slot has no cap
     assert release.forced
 
 

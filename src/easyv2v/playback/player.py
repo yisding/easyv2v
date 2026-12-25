@@ -126,6 +126,7 @@ class Player:
         self._resume = False
         self._piece: tuple[int, int, int] | None = None    # (segment, start_ms, end_ms) of the last timed piece
         self._offset: float | None = None                  # provider time minus received time
+        self._text_lag: float | None = None                # s: how far a segment's first text came behind its sound
         # playout
         self._queue: deque[_Chunk] = deque()
         self._anchor: float | None = None                  # AHEAD: when stream position 0 is due
@@ -196,6 +197,8 @@ class Player:
             self.ledger.transcript(number, ev, 0)
             return number
         speech = self._speech_of(ev)
+        if speech.voiced and ev.text.strip() and not self.ledger._segment(speech.number).pieces:
+            self._text_lag = self._now - speech.onset_at - self.ledger._shortest_s(ev.text)
         rx_ms = speech.rx_ms
         if self._caps.transcript_times and ev.start_ms is not None:
             fresh = self._piece is None or self._offset is None or self._piece[0] != speech.number
@@ -277,6 +280,7 @@ class Player:
         claim = self.gate.claim(ClaimKind.EXCLUSIVE, owner, now=now, ttl_s=length + CLIP_GRACE_S)
         self._marks += 1
         self._clip = _Playing(clip, owner, claim, pcm, f"clip{self._marks}")
+        self.ledger._begin_clip(clip.id, clip.text, len(pcm) // self._out.sample_width)
         return claim
 
     def stop_clip(self, owner: str, now: float) -> Cut:
@@ -439,8 +443,10 @@ class Player:
             return self._start_segment()
         newest = self._speeches[self._segment]
         if not self._caps.transcript_times or ev.start_ms is None:
-            if newest.resumed and self.ledger._too_soon(newest.number, ev.text) \
-                    and not self.ledger._overfull(newest.number - 1, ev.text):
+            early = newest.resumed and self.ledger._too_soon(newest.number, ev.text)
+            if self._text_lag is not None and newest.voiced and 1 < newest.number <= self.gate.stale_through + 1:
+                early |= self._now < newest.onset_at + self._text_lag - _EPS       # sooner than its text can be here
+            if early and not self.ledger._overfull(newest.number - 1, ev.text):
                 return self._speeches[newest.number - 1]   # a late piece of the sentence that was fenced
             if newest.ended and newest.voiced and ev.text.strip() and self.ledger._overfull(newest.number, ev.text):
                 return self._start_segment()               # the next sentence, ahead of its audio
@@ -493,7 +499,6 @@ class Player:
         cursor = self._transport.write(self._ramped(pcm)[0], mark=playing.mark if ends else None)
         width = self._out.sample_width
         self.ledger.clip_written(playing.clip.id, len(pcm) // width, cursor, len(playing.pcm) // width)
-        self.ledger._name_clip(playing.clip.id, playing.clip.text)
         return len(pcm) // width
 
     def _write(self, parts: list[_Chunk]) -> int:
@@ -569,17 +574,19 @@ class Player:
         if speech.heard_from is None:
             begins = {OutputTiming.REALTIME: speech.onset_at, OutputTiming.BURST: now}
             speech.heard_from = begins.get(self._timing, now)
-        if speech.held and self._holds and chunk.voiced \
-                and not self.ledger._passed(speech.number, chunk.position, speech.passed):
+        if speech.held and self._holds and chunk.voiced:
+            passed = self.ledger._passed(speech.number, chunk.position, speech.passed)
             arrival = max(chunk.at, speech.heard_from + self._out_ms(chunk.position) / 1000)
-            if now < arrival + self._hold_ms / 1000 - _EPS:
+            waits = now < arrival + self._hold_ms / 1000 - _EPS
+            # BURST, AHEAD: the text comes at the pace of speech, so later frames would wait again. The full delay, once.
+            if waits and (not passed or self._timing is not OutputTiming.REALTIME):
                 if idle and self._waiting_since is None:
                     self._waiting_since = now
                 return False
-            if self._hold_timeout == "drop":
+            if not passed and self._hold_timeout == "drop":
                 self._time_out(speech, now)
                 return False
-            self._unchecked += self._out_ms(self._size(chunk))
+            self._unchecked += 0.0 if passed else self._out_ms(self._size(chunk))
         if self._waiting_since is not None:
             self._added += (now - self._waiting_since) * 1000
             self._waiting_since = None

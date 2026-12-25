@@ -348,6 +348,7 @@ class _Link:
         self._events: asyncio.Queue[p.ModelEvent] = asyncio.Queue()
         self._ended = self.lost = False
         self.work: dict[str, Literal["open", "receipt", "answered", "withdrawn"]] = {}
+        self._status_asks: set[str] = set()                  # hand-offs whose words only ask how it is going (6.6 step 4)
         self._memory = model._tokens.get(setup.resume_token or "") or _Memory(tools={tool.name for tool in setup.tools})
         # the clock
         self.ms = 0.0
@@ -718,6 +719,8 @@ class _Link:
         self._become_busy(bool(events))
         for event in events:
             self.work[event.work_id] = "open"
+            if asked.strip() and (status_question(asked) or not has_content_word(asked)):
+                self._status_asks.add(event.work_id)
             self._emit(event)
             if self._hit("duplicate_work") is not None:      # the same id once more on the wire: reported once (rule 6 of 5.2)
                 self._tap("in", _frame(event))
@@ -781,6 +784,8 @@ class _Link:
         if problem is not None:
             self._at(self.ms + delay, lambda: self._emit(p.OpRejected(op.op_id, _ERROR + problem[0], problem[1])))
             return
+        if isinstance(op, p.RequestSpeech) and op.work_id in self._status_asks and self.work[op.work_id] == "open":
+            self.work[op.work_id] = "receipt"                # a spoken line is its answer; any other hand-off stays open
         if channel.acked and self._hit("never_ack") is not None:
             return
         late = self._hit("late_ack") if channel.acked else None

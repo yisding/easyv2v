@@ -14,7 +14,6 @@ from easyv2v.events import (
     AssistantStopped,
     BargeIn,
     CallerPartial,
-    CallerSaid,
     CallerStopped,
     StaleResultDropped,
     StopPhrase,
@@ -221,8 +220,8 @@ async def test_stop_phrase_stops_work_truthfully(like: str, tmp_path: Path) -> N
         await call.caller.quiet(for_s=5.0)
     phrase = call.events(StopPhrase)[0]
     stopping = next(event for event in call.events(TaskChanged) if event.task.status == "stopping")
-    finished = next(event for event in call.events(CallerSaid) if event.text == "stop")
-    assert stopping.at - finished.at == pytest.approx(0.4, abs=0.1), "400 ms after the caller finished"
+    finished = [event for event in call.events(CallerStopped) if event.at <= stopping.at][-1]
+    assert stopping.at - finished.at == pytest.approx(0.4, abs=0.1), "400 ms after the voice of the caller stopped (6.6)"
     assert stopping.at > phrase.at
     stopped = next(event for event in call.events(TaskChanged) if (event.task.id, event.task.status) == ("t1", "stopped"))
     [ran] = [event for event in call.events(ToolFinished) if event.name == "book_slot"]

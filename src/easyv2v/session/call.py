@@ -103,7 +103,10 @@ class Call:
 
     # ---- what is heard ----
     def on_voice(self, now: float) -> None:
-        if self._greeting is not None and not isinstance(self._greeting.directive, Say):
+        greeting = self._greeting
+        if greeting is None or isinstance(greeting.directive, Say):
+            return
+        if greeting.timing.sent is not None or greeting.plan.route is Route.LOCAL:       # else this is something else
             self._greeting_over()
 
     def on_caller_voice(self, speaking: bool, now: float) -> None:
@@ -127,6 +130,8 @@ class Call:
         self._said_bye["voice"] = words.farewell(text, self._core.shell.language)
 
     def on_receipt(self, receipt: Receipt, now: float) -> None:
+        if receipt is self._greeting and receipt.state is ReceiptState.SENT and isinstance(receipt.directive, GreetingLine):
+            self._core.arm("call:greeting", self._core.parts.row.behaviour.greeting_deadline_s.value)      # from when it left
         if receipt is self._greeting and receipt.settled and receipt.plan.route is not Route.LOCAL and (
                 kind_of(receipt.directive) is Kind.SAY or receipt.proven or receipt.state in (
                     ReceiptState.CANCELLED, ReceiptState.LOST)):

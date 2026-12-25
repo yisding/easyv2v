@@ -105,6 +105,7 @@ class Results:
         self._offers: list[_Offer] = []
         self._status: list[_Status] = []
         self._quiet: dict[str, _Quiet] = {}
+        self._asked: dict[str, float] = {}                 # when the caller's words for the task ended (3.1)
         self._own_moves: set[str] = set()                  # tasks whose own agent changed the stage
         self._clip: Clip | None = policy.waiting_clip
         self._synthesis: Literal["no", "running", "failed"] = "no"
@@ -209,7 +210,7 @@ class Results:
             self._ledger.set_told(offer.task_id, Told.NOTHING)
             self._runtime.emit(StaleResultDropped(task_id=offer.task_id, revision=offer.revision, cause=offer.task_id))
         elif receipt.proven:
-            self._heard(offer, receipt.timing.effect)
+            self._heard(offer, self._line_began(receipt))
         elif state is ReceiptState.REFUSED and not offer.rerouted and (
                 receipt.directive.work_id is not None or isinstance(receipt.directive, Say)):
             if receipt.directive.work_id is not None:
@@ -262,9 +263,19 @@ class Results:
         self._report(offer, Told.GAVE_UP, None)
 
     def _report(self, offer: _Offer, told: Told, at: float | None) -> None:
-        since = self._waiting(offer.task_id, self._runtime.now).since
+        since = self._asked.get(offer.task_id, self._runtime.now)
         self._runtime.emit(AnswerTold(task_id=offer.task_id, told=str(told), offers=offer.offers, cause=offer.task_id,
                                       answer_ms=None if at is None else (at - since) * 1000))
+
+    def _line_began(self, receipt: Receipt) -> float | None:
+        """The first played sound of the line in which the check matched. In a line that was under way when the answer was
+        sent ("Let me check. ..."), the first words after that."""
+        timing = receipt.timing
+        if timing.effect is None:
+            return None
+        since = timing.issued if timing.sent is None else timing.sent
+        return max((turn.started_at for turn in self._runtime.view().turns
+                    if turn.who != "caller" and since <= turn.started_at <= timing.effect), default=timing.opportunity or timing.effect)
 
     def _set_told(self, offer: _Offer, told: Told) -> None:
         if self._ledger.get(offer.task_id).told is not told:
@@ -414,10 +425,11 @@ class Results:
 
     # ---- called by the bridge ----
     def _begin(self, task_id: str, now: float) -> None:
-        """The caller has been waiting since they stopped talking, if that was just now."""
+        """The caller has been waiting since they stopped talking, if that was just now. Called again for a revision."""
         floor = self._runtime.floor()
         just = 0.0 if floor.caller_talking or floor.caller_quiet_s > 10 else floor.caller_quiet_s
         self._quiet.setdefault(task_id, _Quiet(now - just))
+        self._asked[task_id] = now - just
 
     def _forget(self, task_id: str) -> None:
         """The task was revised: nothing of the old revision may be said."""

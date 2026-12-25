@@ -31,9 +31,7 @@ async def _short_call(seed: int, folder: Path) -> None:
     dice = random.Random(seed)
     like = dice.choice((LIVE, LIVE, BIDI, DUPLEX, TURN_BASED))
     transport: Any = [name for name in ("late_cleared", "old_epoch_report", "marks_burst") if dice.random() < 0.3]
-    # Only with transcript times can words that come later than the tail of 1.5 s be put where they belong.
-    lags = (400, 900, 2_000) if like == LIVE else (400, 900)
-    faults = [Fault("late_transcript", at_s=0.0, ms=dice.choice(lags))] if dice.random() < 0.3 else []
+    faults = [Fault("late_transcript", at_s=0.0, ms=dice.choice((400, 900, 2_000)))] if dice.random() < 0.3 else []
     if like == LIVE and dice.random() < 0.3:
         faults.append(Fault("never_yield"))
     model = ScriptedVoiceModel([on_caller("tell me").says(story(dice.randint(6, 20))).always(),
@@ -59,7 +57,7 @@ async def _short_call(seed: int, folder: Path) -> None:
                 await call.caller.coughs(dice.randint(200, 700))
             await call.caller.quiet(for_s=dice.uniform(0.0, 2.0))
         await call.session.stop(force=dice.random() < 0.5)
-    claimed = " ".join(turn.text for turn in call.report.turns if turn.who == "assistant").split()
+    claimed = " ".join(turn.text for turn in call.report.turns if turn.who != "caller").split()
     viewed = " ".join(turn.text for turn in call.session.view.turns if turn.who != "caller").split()
     truth = call.caller.heard_text.split()
     assert in_order(claimed, truth), f"seed {seed} on {like}, report:\nclaimed {claimed}\nheard   {truth}"

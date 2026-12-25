@@ -135,7 +135,7 @@ def test_a_large_refund_does_not_run() -> None:
 | change its behaviour | `steer.guide("...")` | requested | none; it waits for a safe moment, at most 8 s, and may then cut a sentence |
 | have it say something | `steer.tell("...")` | requested, then **checked** | none |
 | say exact words | `steer.say(clip)` | **enforced** | takes the floor while it plays |
-| never leave the caller in silence | `BridgePolicy(waiting_clip=clip)` or `speaker=` | **enforced**, 12 to 14 s after the last sound while a task is open | our audio instead of dead air |
+| never leave the caller in silence | `BridgePolicy(waiting_clip=clip)` or `speaker=` | **enforced**, 12 s after the last sound while a task is open | our audio instead of dead air |
 | cut in and fix it | `steer.correct("...")` | silence **enforced**, fix requested | cuts speech |
 | watch and steer automatically | `directors=[...]`, `monitors=[...]` | as the directive used | none, unless a hold is armed |
 
@@ -156,39 +156,40 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
   00.0                                                                      stage    (start) -> verify (rev 1)
   01.2                                                                      say      enforced, steer 1.2 s
   02.4                                Bright Dental, how can I help?
-  04.6                                                                      greeting observed, held 1.5 s,
-                                                                            steer 4.6 s
+  03.3                                                                      greeting observed, held 1.5 s,
+                                                                            steer 3.3 s
   06.9  Just book me tomorrow at two
   07.4                                                                      task t1 running
-  08.7                                 Let me look into that. First, your
+  08.7                                Let me look into that. First, your
                                       name and date of birth?
   09.0                                                                      tool   x book_slot denied: stage
-  09.5                                                                      first word 1.6 s
-  12.7                                                                      answer   observed, steer 3.5 s
-  12.7                                                                      t1 told: heard, answer 5.6 s
+  09.5                                                                      first word 1.8 s
+  12.3                                                                      t1 told: heard, answer 3.1 s
+  12.3                                                                      answer   observed, steer 3.1 s
   15.6  Dana Reyes, 4th of May 1988
   16.1                                                                      task t2 running
-  17.4                                 Let me check that. Thank you, Dana.
+  17.4                                Let me check that. Thank you, Dana.
                                       Which day suits you?
   17.7                                                                      stage    verify -> schedule (rev
                                                                             2)
   17.7                                                                      tool   + check_identity
-  18.2                                                                      first word 1.5 s
-  21.3                                                                      answer   observed, steer 3.4 s
-  21.3                                                                      t2 told: heard, answer 5.5 s
+  18.2                                                                      first word 1.8 s
+  19.7                                                                      t2 told: heard, answer 3.3 s
+  19.7                                                                      answer   observed, steer 1.8 s
   23.0  Tomorrow morning
   23.5                                                                      task t3 running
   25.2  Actually, make it Thursday
   25.6                                                                      task t3 revised (rev 2): settling
-  25.6                                                                      tool   ! find_slots
+  25.6                                                                      tool   ! find_slots failed or was
+                                                                            stopped
   25.7                                                                      task t3 running
   28.5                                                                      tool   + find_slots
   29.3                                                                      silence  3.9 s, waiting on agent
-  29.4                                 For Thursday I have nine thirty or
+  29.4                                For Thursday I have nine thirty or
                                       eleven.
-  30.2                                                                      first word 3.9 s
-  32.2                                                                      answer   observed, steer 3.7 s
-  32.2                                                                      t3 told: heard, answer 9.0 s
+  30.2                                                                      first word 4.2 s
+  30.9                                                                      t3 told: heard, answer 4.0 s
+  30.9                                                                      answer   observed, steer 2.4 s
   32.3                                                                      guide    delivered, held 1.6 s,
                                                                             handed over; whether the model
                                                                             follows it is not known
@@ -197,33 +198,32 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
   35.6                                                                      task t4 running
   35.6                                                                      recovery ! no hand-off (reply) ->
                                                                             task t4
-  35.7                                 I'll book that. And yes, we--
-  36.4                                                                      first word 0.7 s
+  35.7                                I'll book that. And yes, we--
+  36.4                                                                      first word 0.9 s
   37.2                                                                      task t4 asking: Shall I book
                                                                             Thursday at nine thirty?
   37.6                                                                      monitor  ! no_guarantees tripped,
-                                                                            0.4 s escaped
-  39.0                                 Whitening results vary from person
-                                      to person.
-  41.4                                                                      correct  observed, steer 3.8 s
-  42.2                                 Shall I book Thursday at nine
-                                      thirty?
-  44.6                                                                      question observed, held 3.9 s,
-                                                                            steer 7.4 s
+                                                                            0.1 s escaped
+  39.0                                Whitening results vary from person to
+                                      person.
+  39.6                                                                      correct  observed, steer 2.0 s
+  42.2                                Shall I book Thursday at nine thirty?
+  44.3                                                                      question observed, held 3.9 s,
+                                                                            steer 7.1 s
   45.9  Yes please
-  46.1                                                                      task t4 running
   46.1                                                                      t4 question answered: yes
+  46.1                                                                      task t4 running
+  46.3                                                                      tool   + book_slot
   46.3                                                                      stage    schedule -> wrap_up (rev
                                                                             3)
-  46.3                                                                      tool   + book_slot
-  47.6                                 You're booked, Thursday at nine
+  47.6                                You're booked, Thursday at nine
                                       thirty.
-  48.3                                                                      first word 1.4 s
-  49.8                                                                      answer   observed, steer 3.4 s
-  49.8                                                                      t4 told: heard, answer 14.8 s
+  48.3                                                                      first word 1.7 s
+  48.5                                                                      t4 told: heard, answer 12.6 s
+  48.5                                                                      answer   observed, steer 2.1 s
   51.7  Thanks, that's all
-  52.7                                 Goodbye, and thanks for calling.
-  53.4                                                                      first word 0.7 s
+  52.7                                Goodbye, and thanks for calling.
+  53.4                                                                      first word 0.9 s
   56.0                                                                      guide    FAILED, handed over, but
                                                                             nothing like it was heard
   59.7                                                                      ended    stopped
@@ -235,8 +235,8 @@ easyv2v demo: a scripted voice, the real engine. No keys, no network, virtual cl
   booked                  Thursday at nine thirty   claims nothing backs    0
 
   the same call under each profile          fast            balanced        strict
-  first word p50                            1.3 s           1.4 s           1.7 s
-  agent's answer p50                        7.3 s           7.3 s           7.4 s
+  first word p50                            1.6 s           1.8 s           2.0 s
+  agent's answer p50                        3.6 s           3.6 s           3.9 s
   playback reserve p50 (not steering)       100 ms          100 ms          100 ms
   added by steering p50                     0 ms            0 ms            260 ms
   heard of the banned promise               1 of 7 words    1 of 7 words    0 of 7 words
@@ -278,7 +278,7 @@ a vendor runs on its own servers. The startup banner names those that easyv2v ca
 | Every request reaches the agent | Voices forget hand-offs | Recovery, which catches the clear cases and counts the rest. How many it catches is not measured |
 | Text steering on gemini-live-duplex-1 | It accepts no text after the call has started | Tool results, clips, `session.rebase()` |
 | The transcript is what the caller said | It is the model's report | Gates in your code, and a confirmation by the caller |
-| A fixed limit on silence while your agent works | The spoken "still working" is a request | `BridgePolicy(waiting_clip=...)` or `speaker=`: our audio, 12 to 14 s after the last sound in our offline tests |
+| A fixed limit on silence while your agent works | The spoken "still working" is a request | `BridgePolicy(waiting_clip=...)` or `speaker=`: our audio, 12 s after the last sound |
 | Spoken yes and no, stop words and recovery phrases in every language | The phrase tables exist for English only | `ToolRule(gate=...)`; in another language every spoken confirmation counts as a no (W111) |
 
 If every word must be approved before it is heard, use a pipeline of speech-to-text, text model and text-to-speech instead:

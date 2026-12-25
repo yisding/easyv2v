@@ -16,6 +16,7 @@ from easyv2v.events import Event
 from easyv2v.testing import Caller, ScriptedVoiceModel
 
 LIVE, LIVE_1_1, BIDI = "openai/gpt-live-1.2", "openai/gpt-live-1.1", "gemini/gemini-live-1"
+DUPLEX = "gemini/gemini-live-duplex-1"
 
 E_ = TypeVar("E_", bound=Event)
 
