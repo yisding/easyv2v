@@ -1,0 +1,6 @@
+easyv2v
+
+Parts of this software (the G.711 companding tables in src/easyv2v/audio/pcm.py)
+are ported from EasyCat, a sibling project of the same copyright holder, which is
+licensed under the BSD 2-Clause License. The copyright notice and the license
+text are the ones in the LICENSE file.

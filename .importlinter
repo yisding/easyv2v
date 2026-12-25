@@ -1,0 +1,422 @@
+; The import rules of the specification, section 4. Lowest layer last. Imports under TYPE_CHECKING do not count.
+; Adapters are reached by name through importlib, which leaves no import edge.
+[importlinter]
+root_package = easyv2v
+include_external_packages = True
+exclude_type_checking_imports = True
+
+[importlinter:contract:layers]
+name = Layers
+type = layers
+layers =
+    easyv2v.app : easyv2v.cli : easyv2v.testing
+    easyv2v.session.core : easyv2v.session.session : easyv2v.session.speech : easyv2v.session.call : easyv2v.session.link : easyv2v.session.uplink : easyv2v.session.lifecycle
+    easyv2v.brains.detect : easyv2v.brains.langgraph : easyv2v.brains.openai_agents : easyv2v.brains.plain : easyv2v.brains.pydantic_ai : easyv2v.bridge : easyv2v.journal : easyv2v.models.gemini_bidi : easyv2v.models.gemini_bidi_wire : easyv2v.models.gemini_li : easyv2v.models.gpt_live : easyv2v.models.gpt_live_wire : easyv2v.oversight : easyv2v.playback : easyv2v.prompts.text : easyv2v.prompts.voice : easyv2v.steering.api : easyv2v.steering.delivery : easyv2v.steering.floor : easyv2v.steering.planner : easyv2v.steering.receipts : easyv2v.steering.stages : easyv2v.steering.store : easyv2v.steering.verify : easyv2v.transports.browser : easyv2v.transports.local : easyv2v.transports.memory : easyv2v.transports.server : easyv2v.transports.twilio
+    easyv2v.models.table : easyv2v.models.socket
+    easyv2v.session.ports
+    easyv2v.events
+    easyv2v.brains.protocol
+    easyv2v.view
+    easyv2v.tools
+    easyv2v.steering.directives
+    easyv2v.profiles
+    easyv2v.transports.protocol
+    easyv2v.models.capabilities
+    easyv2v.models.protocol
+    easyv2v.errors : easyv2v.types : easyv2v.text : easyv2v._clock : easyv2v.audio
+
+[importlinter:contract:component-playback]
+name = L3: playback imports no other component
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.playback
+forbidden_modules =
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+
+[importlinter:contract:component-steering]
+name = L3: steering imports no other component
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+
+[importlinter:contract:component-prompts]
+name = L3: prompts imports no other component
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.prompts.voice
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+
+[importlinter:contract:component-oversight]
+name = L3: oversight imports no other component
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.oversight
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.bridge
+    easyv2v.journal
+
+[importlinter:contract:component-bridge]
+name = L3: bridge imports no other component
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.bridge
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.journal
+
+[importlinter:contract:component-journal]
+name = L3: journal imports no other component
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.journal
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+
+[importlinter:contract:component-pure]
+name = L3: prompts.text and steering.receipts import no other component
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.prompts.text
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+    easyv2v.steering.receipts
+
+[importlinter:contract:component-receipts]
+name = L3: steering.receipts imports at most prompts.text
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.steering.receipts
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+
+[importlinter:contract:adapter-models]
+name = L3: models adapters import L0-L2 and their own package only
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.models.gpt_live
+    easyv2v.models.gpt_live_wire
+    easyv2v.models.gemini_bidi
+    easyv2v.models.gemini_bidi_wire
+    easyv2v.models.gemini_li
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+    easyv2v.prompts.text
+    easyv2v.steering.receipts
+    easyv2v.transports.memory
+    easyv2v.transports.local
+    easyv2v.transports.browser
+    easyv2v.transports.twilio
+    easyv2v.transports.server
+    easyv2v.brains.detect
+    easyv2v.brains.plain
+    easyv2v.brains.openai_agents
+    easyv2v.brains.pydantic_ai
+    easyv2v.brains.langgraph
+
+[importlinter:contract:adapter-transports]
+name = L3: transports adapters import L0-L2 and their own package only
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.transports.memory
+    easyv2v.transports.local
+    easyv2v.transports.browser
+    easyv2v.transports.twilio
+    easyv2v.transports.server
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+    easyv2v.prompts.text
+    easyv2v.steering.receipts
+    easyv2v.models.gpt_live
+    easyv2v.models.gpt_live_wire
+    easyv2v.models.gemini_bidi
+    easyv2v.models.gemini_bidi_wire
+    easyv2v.models.gemini_li
+    easyv2v.brains.detect
+    easyv2v.brains.plain
+    easyv2v.brains.openai_agents
+    easyv2v.brains.pydantic_ai
+    easyv2v.brains.langgraph
+
+[importlinter:contract:adapter-brains]
+name = L3: brains adapters import L0-L2 and their own package only
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.brains.detect
+    easyv2v.brains.plain
+    easyv2v.brains.openai_agents
+    easyv2v.brains.pydantic_ai
+    easyv2v.brains.langgraph
+forbidden_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+    easyv2v.prompts.text
+    easyv2v.steering.receipts
+    easyv2v.models.gpt_live
+    easyv2v.models.gpt_live_wire
+    easyv2v.models.gemini_bidi
+    easyv2v.models.gemini_bidi_wire
+    easyv2v.models.gemini_li
+    easyv2v.transports.memory
+    easyv2v.transports.local
+    easyv2v.transports.browser
+    easyv2v.transports.twilio
+    easyv2v.transports.server
+
+[importlinter:contract:adapters-by-name]
+name = Adapters are imported only lazily by name
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+    easyv2v.prompts.text
+    easyv2v.steering.receipts
+    easyv2v.session.core
+    easyv2v.session.session
+    easyv2v.session.speech
+    easyv2v.session.call
+    easyv2v.session.link
+    easyv2v.session.uplink
+    easyv2v.session.lifecycle
+    easyv2v.models.table
+    easyv2v.models.socket
+    easyv2v.session.ports
+    easyv2v.events
+    easyv2v.brains.protocol
+    easyv2v.view
+    easyv2v.tools
+    easyv2v.steering.directives
+    easyv2v.profiles
+    easyv2v.transports.protocol
+    easyv2v.models.capabilities
+    easyv2v.models.protocol
+    easyv2v.app
+    easyv2v.cli
+    easyv2v.testing
+forbidden_modules =
+    easyv2v.models.gpt_live
+    easyv2v.models.gpt_live_wire
+    easyv2v.models.gemini_bidi
+    easyv2v.models.gemini_bidi_wire
+    easyv2v.models.gemini_li
+    easyv2v.transports.memory
+    easyv2v.transports.local
+    easyv2v.transports.browser
+    easyv2v.transports.twilio
+    easyv2v.transports.server
+    easyv2v.brains.detect
+    easyv2v.brains.plain
+    easyv2v.brains.openai_agents
+    easyv2v.brains.pydantic_ai
+    easyv2v.brains.langgraph
+
+[importlinter:contract:testing]
+name = Only cli/demo.py imports easyv2v.testing
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.app
+    easyv2v.cli.main
+    easyv2v.cli.doctor
+    easyv2v.cli.replay
+    easyv2v.session.core
+    easyv2v.session.session
+    easyv2v.session.speech
+    easyv2v.session.call
+    easyv2v.session.link
+    easyv2v.session.uplink
+    easyv2v.session.lifecycle
+    easyv2v.playback
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.steering.verify
+    easyv2v.steering.store
+    easyv2v.steering.stages
+    easyv2v.steering.api
+    easyv2v.prompts.voice
+    easyv2v.oversight
+    easyv2v.bridge
+    easyv2v.journal
+    easyv2v.prompts.text
+    easyv2v.steering.receipts
+    easyv2v.models.gpt_live
+    easyv2v.models.gpt_live_wire
+    easyv2v.models.gemini_bidi
+    easyv2v.models.gemini_bidi_wire
+    easyv2v.models.gemini_li
+    easyv2v.transports.memory
+    easyv2v.transports.local
+    easyv2v.transports.browser
+    easyv2v.transports.twilio
+    easyv2v.transports.server
+    easyv2v.brains.detect
+    easyv2v.brains.plain
+    easyv2v.brains.openai_agents
+    easyv2v.brains.pydantic_ai
+    easyv2v.brains.langgraph
+    easyv2v.models.table
+    easyv2v.models.socket
+    easyv2v.session.ports
+    easyv2v.events
+    easyv2v.brains.protocol
+    easyv2v.view
+    easyv2v.tools
+    easyv2v.steering.directives
+    easyv2v.profiles
+    easyv2v.transports.protocol
+    easyv2v.models.capabilities
+    easyv2v.models.protocol
+    easyv2v.errors
+    easyv2v.types
+    easyv2v.text
+    easyv2v._clock
+    easyv2v.audio
+forbidden_modules =
+    easyv2v.testing
+
+[importlinter:contract:pure]
+name = The pure modules do not import asyncio
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    easyv2v.steering.planner
+    easyv2v.steering.floor
+    easyv2v.steering.delivery
+    easyv2v.bridge.ledger
+    easyv2v.playback.gate
+    easyv2v.playback.ledger
+    easyv2v.prompts
+    easyv2v.models.gpt_live_wire
+    easyv2v.models.gemini_bidi_wire
+forbidden_modules =
+    asyncio

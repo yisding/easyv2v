@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.import_linter_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Journals and probe recordings may contain what callers said.
+.easyv2v/
+probes/.cache/
+
+.env
+.env.*
+!.env.example
+*.key
+*.pem

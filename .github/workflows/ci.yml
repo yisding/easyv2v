@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check
+      - run: uv run mypy --strict src probes tests/support tests/contract tests/fakes
+      - run: uv run lint-imports
+
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.x"]                    # the oldest supported, and the newest released
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --locked pytest
+        env:
+          UV_PYTHON: ${{ steps.python.outputs.python-path }}
+
+  frameworks:
+    name: ${{ matrix.extra }} (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        extra: [openai-agents, pydantic-ai, langchain]
+        version: [floor, newest]
+        include:                                   # the floors of pyproject.toml; langchain 1.7.0 itself needs langgraph 1.3.2
+          - { extra: openai-agents, tests: tests/brains/test_openai_agents.py }
+          - { extra: pydantic-ai, tests: tests/brains/test_pydantic_ai.py }
+          - { extra: langchain, tests: tests/brains/test_langgraph.py }
+          - { extra: openai-agents, version: floor, pins: "openai-agents==0.30.0" }
+          - { extra: pydantic-ai, version: floor, pins: "pydantic-ai-slim==2.84.0" }
+          - { extra: langchain, version: floor, pins: "langchain==1.7.0 langgraph==1.3.2" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.11
+      - run: uv pip install -e ".[${{ matrix.extra }}]" pytest "pytest-asyncio>=1.5" ${{ matrix.pins }}
+      - run: .venv/bin/pytest ${{ matrix.tests }}
+
+  docs:
+    name: generated docs are up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --locked easyv2v docs --json
+      - run: uv run --locked pytest tests/docs
+
+  wheel:
+    name: demo from the wheel, network blocked
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build --wheel
+      - run: |
+          uv venv --python 3.11 "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean/bin/python" dist/*.whl
+      - name: easyv2v demo in a network namespace with no interfaces
+        working-directory: ${{ runner.temp }}
+        run: sudo unshare --net -- sudo -u "$USER" "$RUNNER_TEMP/clean/bin/easyv2v" demo
